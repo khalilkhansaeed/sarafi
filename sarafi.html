@@ -1469,8 +1469,10 @@ html{scroll-behavior:auto!important}
       <div id="txmAedWrap" style="display:none">
         <label class="aedtog"><input type="checkbox" id="txmAedUseOffice" onchange="entryAedToggle()">Route AED through the UAE office</label>
         <div class="field" id="txmAedOfficeField"><label>AED office *</label><select id="txmAedOffice" onchange="entryAedOfficeChanged()"></select></div>
+        <label class="aedtog" id="txmAedCustWrap" style="display:none"><input type="checkbox" id="txmAedCust" onchange="entryAedCustToggle()"><span id="txmAedCustText">Book the AED leg to the second account</span></label>
         <p class="cpnote" id="txmAedNote" style="text-align:left"></p>
       </div>
+      <label class="aedtog" id="txmPairWrap" style="display:none"><input type="checkbox" id="txmPair" onchange="entryPairToggle()"><span id="txmPairText">Add the foreign amount to the second account too</span></label>
       <p class="cpnote" id="txmExchHint" style="text-align:left"></p>
     </div>
     <div class="field" id="txmAmtWrap"><label id="txmAmtLbl">Amount *</label><input id="txmAmt" type="text" inputmode="decimal" autocomplete="off" placeholder="0" oninput="entryPreview()"><p class="cpnote" id="txmAmtNote" style="display:none;text-align:left"></p></div>
@@ -6530,6 +6532,21 @@ function nextHawalaNum(acctId,cur,et){
   });
   return String(m+1);
 }
+async function maxHawalaFor(acctId,cur,et){
+  let m=0;
+  DATA.txns.forEach(t=>{
+    if(!t||t.deleted===true)return;
+    if(String(t.accountId||'')!==String(acctId)||String(t.currency||'')!==String(cur)||String(t.entryType||'')!==String(et))return;
+    const n=Number(t.hawalaNo);if(!isNaN(n)&&n>m)m=n;
+  });
+  if(fdb&&navigator.onLine){
+    try{
+      const docs=await readAllDocs('txns',q=>q.where('accountId','==',acctId).where('currency','==',cur).where('entryType','==',et));
+      (docs||[]).forEach(d=>{const n=Number(d.hawalaNo);if(!isNaN(n)&&n>m)m=n});
+    }catch(e){}
+  }
+  return m;
+}
 function autoPageNo(ds,acctId){
   const s=getSession()||{};
   const acct=acctId?getAcc(acctId):null;
@@ -6920,7 +6937,10 @@ function exchangePlan(){
     if(!office){const os=aedOfficeAccounts();if(os.length)office=os[0]}
     useOffice=!!office;
   }
-  return {a,p,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,office,useOffice};
+  let useCust=false,include2ndPair=false;
+  if(p&&!destCur&&currExch==='AED'&&_entry.aedUseCust){useCust=true;useOffice=false}
+  if(p&&!destCur&&currExch!=='AED'&&_entry.include2ndPair)include2ndPair=true;
+  return {a,p,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,office,useOffice,useCust,include2ndPair};
 }
 function exchTextFor(amount,curr,rate){
   const n=Number(amount)||0, r=Number(rate)||0;
@@ -6929,7 +6949,7 @@ function exchTextFor(amount,curr,rate){
 }
 function exchangeLegCount(){
   const x=exchangePlan();
-  return 1+(x.p?1:0)+(x.mainCur?1:0)+(x.destCur?1:0)+(x.useOffice?1:0);
+  return 1+(x.p?1:0)+(x.mainCur?1:0)+(x.destCur?1:0)+(x.useOffice?1:0)+(x.useCust?1:0)+(x.include2ndPair?1:0);
 }
 function openEntry(type){
   if(!EDITOR){toast('Turn on Editor mode in Settings first','err');return}
@@ -6948,7 +6968,7 @@ function openEntry(type){
     date:ds,time:nowHM(),page:autoPageNo(ds,a.id),currency:currency,amount:'',
     darak:cross?'حواله':(mainCur?legDarak(et):'نغدي'),hawala:'',detail:'',partyId:'',
     exchange:mainCur,currExch:currExch,currAmount:'',rate:'',destCurrAmount:'',destRate:'',
-    aedOfficeId:offices.length?offices[0].id:'',aedUseOffice:aedOfficeEnabled(),
+    aedOfficeId:offices.length?offices[0].id:'',aedUseOffice:aedOfficeEnabled(),aedUseCust:false,include2ndPair:false,
     counterpartId:'',counterpartName:'',counterpartType:'',counterpartEntryType:et,
     localCustId:'',localCustName:'',localCustType:'',orig:null};
   if(cross&&!_entry.hawala){const h=nextHawalaNo(a.id,_entry.currency,_entry.entryType);if(h)_entry.hawala=h}
@@ -7036,6 +7056,10 @@ function openExchangeEdit(t,legs){
   let note='';
   try{note=detailNote(base.detail,base.entryType,base.darak,counterMain,base.hawalaNo,[],exchTxt)}catch(e){note=''}
   const isAed=String(exCurr||'')==='AED';
+  const destNonCur=!!dest&&!isCurrencyAcct(dest);
+  const destExtra=destNonCur?work.find(x=>x.accountId===dest.id&&!x.currExch&&String(x.currency||'')!==String(base.currency||'')&&x.entryType===base.entryType):null;
+  const useCust=isAed&&!!destExtra&&String(destExtra.currency||'')==='AED'&&!office;
+  const include2nd=!isAed&&!!destExtra&&!office;
   _entry={mode:'editGroup',exchange:true,groupIds:legs.map(x=>x.id),origGroup:JSON.parse(JSON.stringify(legs)),
     txnId:base.id,pairTxnId:null,accountId:base.accountId,entryType:base.entryType||JAMA,
     date:String(base.date||todayLocalIso()),time:tm,page:String(base.pageNo||autoPageNo(base.date,base.accountId)),
@@ -7043,7 +7067,7 @@ function openExchangeEdit(t,legs){
     darak:base.darak||legDarak(base.entryType),hawala:'',detail:note,partyId:dest?dest.id:'',
     currExch:String(exCurr||''),currAmount:String(Number(exAmt)||(mainForeign?Number(mainForeign.amount):'')||''),
     rate:String(Number(exRate)||''),destCurrAmount:String(destCurrAmount||''),destRate:String(destRate||''),
-    aedOfficeId:office?office.id:'',aedUseOffice:isAed?!!office:aedOfficeEnabled(),
+    aedOfficeId:office?office.id:'',aedUseOffice:isAed?!!office:aedOfficeEnabled(),aedUseCust:useCust,include2ndPair:include2nd,
     orig:JSON.parse(JSON.stringify(base)),origSib:null};
   paintEntry();
   openModal('m-tx');
@@ -7188,11 +7212,19 @@ function paintEntry(){
       }
     }
     const aw=$('#txmAedWrap');
-    if(aw)aw.style.display=(_entry.currExch==='AED')?'block':'none';
-    if(_entry.currExch==='AED'){
+    const aedMode=_entry.currExch==='AED';
+    if(aw)aw.style.display=aedMode?'block':'none';
+    const aedCustOk=aedMode&&!!p&&!partyCur;
+    if(!aedCustOk)_entry.aedUseCust=false;
+    const useCust=!!(aedCustOk&&_entry.aedUseCust);
+    const cw=$('#txmAedCustWrap');
+    if(cw)cw.style.display=aedCustOk?'flex':'none';
+    if($('#txmAedCust'))$('#txmAedCust').checked=useCust;
+    if($('#txmAedCustText'))$('#txmAedCustText').textContent=p?('Book the AED leg to '+p.name+' instead of the office'):'Book the AED leg to the second account';
+    if(aedMode){
       const offices=aedOfficeAccounts();
-      const use=_entry.aedUseOffice!==false;
-      const cb=$('#txmAedUseOffice');if(cb)cb.checked=use;
+      const use=_entry.aedUseOffice!==false&&!useCust;
+      const cb=$('#txmAedUseOffice');if(cb)cb.checked=_entry.aedUseOffice!==false;
       if(use&&(!_entry.aedOfficeId||!offices.some(o=>o.id===_entry.aedOfficeId)))_entry.aedOfficeId=offices.length?offices[0].id:'';
       const fld=$('#txmAedOfficeField');if(fld)fld.style.display=use?'':'none';
       const sel=$('#txmAedOffice');
@@ -7203,20 +7235,28 @@ function paintEntry(){
       }
       const anote=$('#txmAedNote');
       if(anote){
-        if(!use){anote.style.color='';anote.textContent='AED stays in this book — no office routing.';}
+        if(useCust){anote.style.color='';anote.textContent='The AED leg goes to '+((p&&p.name)||'the second account')+'.';}
+        else if(_entry.aedUseOffice===false){anote.style.color='';anote.textContent='AED stays in this book — no office routing.';}
         else if(!offices.length){anote.style.color='var(--bad)';anote.textContent='No AED office branch account. Add one in Accounts → + New Account (type Branch, linked currency AED).';}
         else{anote.style.color='';anote.textContent='AED entries route through '+((getAcc(_entry.aedOfficeId)||offices[0]).name||'the AED office')+'.';}
       }
     }
+    const pairOk=exch&&!!p&&!partyCur&&_entry.currExch!=='AED';
+    if(!pairOk)_entry.include2ndPair=false;
+    const pw=$('#txmPairWrap');
+    if(pw)pw.style.display=pairOk?'flex':'none';
+    if($('#txmPair'))$('#txmPair').checked=!!(pairOk&&_entry.include2ndPair);
+    if($('#txmPairText'))$('#txmPairText').textContent=p?('Also book '+(_entry.currExch||'the currency')+' '+fmtN(Number(_entry.currAmount)||0)+' on '+p.name):'Add the foreign amount to the second account too';
     const hint=$('#txmExchHint');
     if(hint){
       const n=exchangeLegCount();
       const xp=exchangePlan();
       const off=(xp.useOffice&&xp.office)?(' + AED office '+(xp.office.name||'')):'';
-      if(p&&partyCur&&mainCur)hint.textContent=n+' entries: PKR and '+( _entry.currExch||'currency')+' here, PKR and '+exchangeDestLinked(a,p,_entry.currExch)+' on '+p.name+off+'.';
-      else if(p&&mainCur)hint.textContent=n+' entries: PKR on both accounts and '+( _entry.currExch||'currency')+' on '+a.name+off+'.';
-      else if(p&&partyCur)hint.textContent=n+' entries: PKR on both accounts and '+exchangeDestLinked(a,p,_entry.currExch)+' on '+p.name+off+'.';
-      else if(mainCur)hint.textContent=n+' entries: PKR and '+( _entry.currExch||'currency')+' on this account'+off+'.';
+      const extra=(xp.useCust&&xp.p)?(' + AED on '+xp.p.name):(xp.include2ndPair&&xp.p?(' + '+xp.currExch+' on '+xp.p.name):'');
+      if(p&&partyCur&&mainCur)hint.textContent=n+' entries: PKR and '+( _entry.currExch||'currency')+' here, PKR and '+exchangeDestLinked(a,p,_entry.currExch)+' on '+p.name+off+extra+'.';
+      else if(p&&mainCur)hint.textContent=n+' entries: PKR on both accounts and '+( _entry.currExch||'currency')+' on '+a.name+off+extra+'.';
+      else if(p&&partyCur)hint.textContent=n+' entries: PKR on both accounts and '+exchangeDestLinked(a,p,_entry.currExch)+' on '+p.name+off+extra+'.';
+      else if(mainCur)hint.textContent=n+' entries: PKR and '+( _entry.currExch||'currency')+' on this account'+off+extra+'.';
       else hint.textContent='';
     }
   }
@@ -7313,6 +7353,16 @@ function entryAedToggle(){
   setAedUseOffice(v);
   paintEntry();
 }
+function entryAedCustToggle(){
+  if(!_entry)return;
+  _entry.aedUseCust=!!($('#txmAedCust')&&$('#txmAedCust').checked);
+  paintEntry();
+}
+function entryPairToggle(){
+  if(!_entry)return;
+  _entry.include2ndPair=!!($('#txmPair')&&$('#txmPair').checked);
+  paintEntry();
+}
 function entryCalcExchange(){
   if(!_entry)return;
   if(!_entry.exchange){entryPreview();return}
@@ -7354,6 +7404,7 @@ function entryCalcExchange(){
     $('#txmAmtNote').style.display='block';
     $('#txmAmtNote').textContent='Auto: '+(ca||'0')+' '+(_entry.currExch||'')+' '+(down?'÷':'×')+' '+(r||'0')+' = '+(_entry.currency||'PKR')+' '+fmtN(pkr);
   }
+  if($('#txmPairText')&&p)$('#txmPairText').textContent='Also book '+(_entry.currExch||'the currency')+' '+fmtN(Number(_entry.currAmount)||0)+' on '+p.name;
   entryPreview();
 }
 function entryPreview(){
@@ -7424,6 +7475,14 @@ function entryPreview(){
         lines.push('<div class="tpl"><b>'+esc(x.office.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+'AED '+fmtN(x.currAmount)+'</span></div>');
         lines.push('<div class="tpd">AED office balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
       }
+      if((x.useCust||x.include2ndPair)&&x.p&&x.currAmount>0){
+        const cur=x.useCust?'AED':x.currExch;
+        const et=_entry.entryType;
+        const bx=accStat(x.p.id,cur).bal;
+        const ax=bx+(et===JAMA?x.currAmount:-x.currAmount);
+        lines.push('<div class="tpl"><b>'+esc(x.p.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+esc(cur)+' '+fmtN(x.currAmount)+'</span></div>');
+        lines.push('<div class="tpd">'+esc(cur)+' balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
+      }
     }
     const sell=_entry.entryType===JAMA;
     lines.push('<div class="tpd">'+(sell?'Sell ':'Buy ')+esc(fmtN(x.currAmount))+' '+esc(x.currExch||'—')+' @ '+esc(fmtN(x.rate))+' · '+esc(x.base)+' '+esc(fmtN(Number(_entry.amount)||0))+(x.destCur&&x.destCurrAmount>0?' · second '+esc(x.destLinked)+' '+esc(fmtN(x.destCurrAmount)):'')+(x.useOffice&&x.office?' · office '+esc(x.office.name||''):'')+'</div>');
@@ -7446,7 +7505,7 @@ function resetEntryForNext(){
     date:_entry.date,time:nowHM(),page:_entry.page,currency:_entry.currency,darak:_entry.darak,
     amount:'',hawala:'',detail:'',partyId:_entry.partyId||'',
     exchange:!!_entry.exchange,currExch:_entry.currExch||'',currAmount:'',rate:'',destCurrAmount:'',destRate:'',
-    aedOfficeId:_entry.aedOfficeId||'',aedUseOffice:_entry.aedUseOffice!==false,
+    aedOfficeId:_entry.aedOfficeId||'',aedUseOffice:_entry.aedUseOffice!==false,aedUseCust:false,include2ndPair:false,
     counterpartId:'',counterpartName:'',counterpartType:'',counterpartEntryType:_entry.entryType,
     localCustId:'',localCustName:'',localCustType:'',orig:null};
   if(keep.darak==='حواله'){
@@ -7561,11 +7620,13 @@ function entryReadForm(){
     if(_entry.currExch==='AED'){
       if($('#txmAedUseOffice'))_entry.aedUseOffice=!!$('#txmAedUseOffice').checked;
       if($('#txmAedOffice')&&!$('#txmAedOffice').disabled)_entry.aedOfficeId=$('#txmAedOffice').value||'';
+      if($('#txmAedCust'))_entry.aedUseCust=!!$('#txmAedCust').checked;
     }
+    if($('#txmPair'))_entry.include2ndPair=!!$('#txmPair').checked;
   }
 }
 function buildExchangeLegs(plan,o){
-  const {a:main,p:dest,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,office,useOffice}=plan;
+  const {a:main,p:dest,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,office,useOffice,useCust,include2ndPair}=plan;
   const et=o.entryType,opp=et===JAMA?BANAM:JAMA;
   const mainDarak=legDarak(et);
   const mainCounter=(dest&&!destCur)?String(dest.name||''):'';
@@ -7596,6 +7657,14 @@ function buildExchangeLegs(plan,o){
     mk(main,opp,o.darak||legDarak(et),currExch,currAmount,null,
       (buildTxnDetail(opp,legDarak(opp),foreignCounter,'','','')+' په نغدو').trim());
   }
+  if(useCust&&dest){
+    mk(dest,et,o.darak||legDarak(et),'AED',currAmount,null,
+      buildTxnDetail(et,o.darak||legDarak(et),String(main.name||''),'',o.note,'',mainExch));
+  }
+  if(include2ndPair&&dest){
+    mk(dest,et,o.darak||legDarak(et),currExch,currAmount,null,
+      buildTxnDetail(et,o.darak||legDarak(et),String(main.name||''),'',o.note,'',mainExch));
+  }
   if(dest&&destCur){
     mk(dest,et,o.darak||legDarak(et),destLinked,destCurrAmount,{rate:destRate||null},
       buildTxnDetail(et,legDarak(et),destCounter,'','','',destExch));
@@ -7608,7 +7677,7 @@ function buildExchangeLegs(plan,o){
   }
   return legs;
 }
-function saveEntry(keepNext){
+async function saveEntry(keepNext){
   if(!_entry||_entry._saving)return;
   entryReadForm();
   const a=getAcc(_entry.accountId);
@@ -7643,7 +7712,7 @@ function saveEntry(keepNext){
     const down=dir&&dir.direction==='down';
     amt=roundAmt(down?ca/r:ca*r);
     _entry.amount=amt?String(amt):'';
-    if(_entry.currExch==='AED'&&_entry.aedUseOffice!==false){
+    if(_entry.currExch==='AED'&&_entry.aedUseOffice!==false&&!_entry.aedUseCust){
       const offices=aedOfficeAccounts();
       let office=_entry.aedOfficeId?getAcc(_entry.aedOfficeId):null;
       if(!office||!isBranchAcct(office)||String(office.linkedCurrency||'')!=='AED')office=offices[0]||null;
@@ -7695,6 +7764,13 @@ function saveEntry(keepNext){
     if(_entry.mode==='editGroup'&&plan.useOffice&&plan.office){
       const oldOff=(_entry.origGroup||[]).find(x=>x.accountId===plan.office.id&&x.currency==='AED'&&!x.currExch&&String(x.hawalaNo||'')!=='');
       if(oldOff)officeHawala=String(oldOff.hawalaNo);
+    }
+    if(plan.useOffice&&plan.office&&!officeHawala){
+      const mx=await Promise.race([
+        maxHawalaFor(plan.office.id,'AED',_entry.entryType),
+        new Promise(r=>setTimeout(()=>r(null),3000))
+      ]);
+      if(mx!=null)officeHawala=String(Number(mx)+1);
     }
     const built=buildExchangeLegs(plan,{date:_entry.date,time:_entry.time,pageNo:pageNo,
       note:_entry.detail,now:now,pairId:pairId,entryType:_entry.entryType,darak:_entry.darak,amount:amt,officeHawala:officeHawala});
