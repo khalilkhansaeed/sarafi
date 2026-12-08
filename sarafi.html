@@ -6910,12 +6910,21 @@ function exchangeCurrencyList(a,p){
   return cs;
 }
 function exchangeDirAcct(a,p,currExch){
-  const hit=[a,p].find(x=>isCurrencyAcct(x)&&String(x.linkedCurrency||'')===String(currExch||''));
-  return hit||[a,p].find(isCurrencyAcct)||null;
+  const target=_entry&&_entry.aedOfficeId?getAcc(_entry.aedOfficeId):null;
+  const hit=[a,p,target].find(x=>isCurrencyAcct(x)&&String(x.linkedCurrency||'')===String(currExch||''));
+  return hit||[a,p,target].find(isCurrencyAcct)||null;
 }
 function exchangeDestLinked(a,p,currExch){
   if(!isCurrencyAcct(p))return '';
   return String(p.linkedCurrency||currExch||'');
+}
+function aedTargetAccounts(){
+  if(_entry&&_entry.aedUseOffice!==false)return aedOfficeAccounts();
+  const mainId=_entry?_entry.accountId:null;
+  const partyId=_entry?_entry.partyId:null;
+  return DATA.accounts.filter(a=>a&&a.deleted!==true&&!a.isSuperAdmin&&
+    String(a.id)!==String(mainId)&&String(a.id)!==String(partyId))
+    .sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
 }
 function exchangePlan(){
   const a=getAcc(_entry.accountId), p=_entry.partyId?getAcc(_entry.partyId):null;
@@ -6929,18 +6938,29 @@ function exchangePlan(){
   if(destCur && destLinked && destLinked===currExch)destCurrAmount=currAmount;
   const pkr=Number(_entry.amount)||0;
   const destRate=(destCur&&destCurrAmount>0&&pkr>0)?roundRate(pkr/destCurrAmount):0;
-  let office=null,useOffice=false;
-  if(currExch==='AED'&&_entry.aedUseOffice!==false){
-    office=_entry.aedOfficeId?getAcc(_entry.aedOfficeId):null;
-    if(office&&!isBranchAcct(office))office=null;
-    if(office&&String(office.linkedCurrency||'')!=='AED')office=null;
-    if(!office){const os=aedOfficeAccounts();if(os.length)office=os[0]}
-    useOffice=!!office;
+  const bothCurrency=mainCur&&destCur;
+  const isCustomerToCurrency=!!p&&String(a&&a.type||'')==='customer'&&destCur;
+  const isAed=currExch==='AED';
+  const aedMode=isAed&&(!!p||mainCur);
+  const includeToggle=!!(_entry.include2ndPair&&p&&!bothCurrency&&!aedMode);
+  let aedTarget=null,useOffice=false,useCust=false;
+  if(aedMode){
+    const targets=aedTargetAccounts();
+    if(p&&_entry.aedUseCust){
+      aedTarget=p;useCust=true;
+    }else{
+      aedTarget=_entry.aedOfficeId?getAcc(_entry.aedOfficeId):null;
+      if(aedTarget&&!targets.some(t=>String(t.id)===String(aedTarget.id)))aedTarget=null;
+      if(!aedTarget)aedTarget=targets[0]||null;
+      if(aedTarget&&p&&String(aedTarget.id)===String(p.id))useCust=true;
+      useOffice=!!(aedTarget&&isBranchAcct(aedTarget)&&String(aedTarget.linkedCurrency||'')==='AED'&&_entry.aedUseOffice!==false);
+    }
   }
-  let useCust=false,include2ndPair=false;
-  if(p&&!destCur&&currExch==='AED'&&_entry.aedUseCust){useCust=true;useOffice=false}
-  if(p&&!destCur&&currExch!=='AED'&&_entry.include2ndPair)include2ndPair=true;
-  return {a,p,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,office,useOffice,useCust,include2ndPair};
+  const mainForeign=aedMode?(!!p||mainCur):(p?(!isCustomerToCurrency||includeToggle):mainCur);
+  const destForeign=!!p&&(aedMode?bothCurrency:(bothCurrency||isCustomerToCurrency||includeToggle));
+  return {a:a,p:p,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,
+    bothCurrency,isCustomerToCurrency,isAed,aedMode,include2ndPair:includeToggle,
+    office:aedTarget,useOffice,useCust,aedTarget,mainForeign,destForeign};
 }
 function exchTextFor(amount,curr,rate){
   const n=Number(amount)||0, r=Number(rate)||0;
@@ -6949,7 +6969,7 @@ function exchTextFor(amount,curr,rate){
 }
 function exchangeLegCount(){
   const x=exchangePlan();
-  return 1+(x.p?1:0)+(x.mainCur?1:0)+(x.destCur?1:0)+(x.useOffice?1:0)+(x.useCust?1:0)+(x.include2ndPair?1:0);
+  return 1+(x.p?1:0)+(x.mainForeign?1:0)+(x.destForeign?1:0)+((x.aedMode&&x.aedTarget)?1:0);
 }
 function openEntry(type){
   if(!EDITOR){toast('Turn on Editor mode in Settings first','err');return}
@@ -7021,53 +7041,62 @@ function openEntryEdit(id){
   openModal('m-tx');
 }
 function openExchangeEdit(t,legs){
-  const officeLegs=legs.filter(x=>isBranchAcct(getAcc(x.accountId)));
-  const office=officeLegs.length?getAcc(officeLegs[0].accountId):null;
-  const work=legs.filter(x=>!isBranchAcct(getAcc(x.accountId)));
-  const pkrs=work.filter(x=>x.currExch&&Number(x.rate)>0&&String(x.currency||'')!==String(x.currExch||''));
-  const baseCur=pkrs.length?String(pkrs[0].currency||''):String(t.currency||'');
-  const tForeign=work.some(x=>x.id!==t.id&&x.currExch&&String(x.currExch)===String(t.currency));
-  let base=pkrs.find(x=>x.accountId===t.accountId)||null;
-  if(!base&&!tForeign&&String(t.currency||'')===baseCur&&work.some(x=>x.id===t.id))base=t;
-  if(!base)base=pkrs[0]||work[0]||t;
-  const src=(base.currExch&&Number(base.rate)>0)?base:(pkrs.find(x=>x.id!==base.id)||base);
+  const pkrs=legs.filter(x=>x.currExch&&Number(x.rate)>0&&String(x.currency||'')!==String(x.currExch||''));
+  let base=pkrs.find(x=>String(x.accountId)===String(t.accountId))||pkrs[0]||t;
+  const src=(base.currExch&&Number(base.rate)>0)?base:(pkrs[0]||base);
   const exCurr=src.currExch,exAmt=src.currAmount,exRate=src.rate;
-  const a=getAcc(base.accountId);
-  if(!a){toast('Entry not found','err');return}
-  const why=writeBlockReason(a);
+  const mainAcct=getAcc(base.accountId);
+  if(!mainAcct){toast('Entry not found','err');return}
+  const why=writeBlockReason(mainAcct);
   if(why){toast(why,'err');return}
-  const ids=[...new Set(work.map(x=>x.accountId))].filter(Boolean);
-  let dest=null;
-  if(ids.length>1){
-    const oid=ids.find(id=>id!==base.accountId);
-    dest=oid?getAcc(oid):null;
+  const opp=base.entryType===JAMA?BANAM:JAMA;
+  const otherPKR=legs.find(x=>x.id!==base.id&&
+    String(x.accountId)!==String(base.accountId)&&
+    String(x.currency||'')===String(base.currency||'')&&
+    x.entryType===opp)||null;
+  const destAcct=otherPKR?getAcc(otherPKR.accountId):null;
+  const mainCur=isCurrencyAcct(mainAcct), destCur=isCurrencyAcct(destAcct);
+  const bothCurrency=mainCur&&destCur;
+  const isCustomerToCurrency=!!destAcct&&String(mainAcct.type||'')==='customer'&&destCur;
+  const isAed=String(exCurr||'')==='AED';
+  const mainForeignLeg=legs.find(x=>x.id!==base.id&&
+    String(x.accountId)===String(base.accountId)&&
+    String(x.currency||'')===String(exCurr||'')&&
+    !x.currExch&&x.entryType===opp)||null;
+  const destForeignLeg=(isAed&&!bothCurrency)?null:(destAcct?legs.find(x=>String(x.accountId)===String(destAcct.id)&&
+    x.id!==(otherPKR&&otherPKR.id)&&!x.currExch&&x.entryType===base.entryType&&
+    String(x.currency||'')!==String(base.currency||'')&&
+    (bothCurrency?Number(x.rate)>0:String(x.currency||'')===String(exCurr||'')))||null:null);
+  let targetLeg=null;
+  if(isAed){
+    targetLeg=legs.find(x=>String(x.currency||'')==='AED'&&
+      x.entryType===base.entryType&&!x.currExch&&!(Number(x.rate)>0)&&
+      x.id!==base.id&&(!otherPKR||x.id!==otherPKR.id)&&
+      (!destForeignLeg||x.id!==destForeignLeg.id))||null;
   }
-  const destPKR=dest?(pkrs.find(x=>x.accountId===dest.id)||null):null;
-  const mainForeign=work.find(x=>x.accountId===base.accountId&&x.id!==base.id&&
-    String(x.currency||'')===String(exCurr||'')&&!isExchangeTxn(x))||null;
-  const destForeign=dest?(work.find(x=>x.accountId===dest.id&&x.id!==(destPKR&&destPKR.id)&&
-    x.id!==(mainForeign&&mainForeign.id)&&String(x.currency||'')!==String(base.currency||''))||null):null;
-  const tm=base.time||(base.updatedAt?(function(){const d=new Date(base.updatedAt);return isNaN(d)?'':String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')})():nowHM());
-  const destLinked=dest?String(dest.linkedCurrency||(destForeign&&destForeign.currency)||(destPKR&&destPKR.currExch)||exCurr||''):'';
-  const destCurrAmount=dest?(Number((destForeign&&destForeign.amount)||(destPKR&&destPKR.currAmount))||''):'';
-  const destRate=dest?(Number(destPKR&&destPKR.rate)||(destCurrAmount?roundRate((Number(base.amount)||0)/Number(destCurrAmount)):0)):0;
-  const counterMain=(dest&&!isCurrencyAcct(dest))?String(dest.name||''):'';
+  const targetAcct=targetLeg?getAcc(targetLeg.accountId):null;
+  const useCust=!!(isAed&&targetAcct&&destAcct&&String(targetAcct.id)===String(destAcct.id));
+  const useOffice=!!(isAed&&targetAcct&&isBranchAcct(targetAcct)&&String(targetAcct.linkedCurrency||'')==='AED');
+  const include2nd=!isAed&&!!destAcct&&!bothCurrency&&
+    (isCustomerToCurrency?!!mainForeignLeg:!!destForeignLeg);
+  const destLinked=destAcct?String(destAcct.linkedCurrency||(destForeignLeg&&destForeignLeg.currency)||(otherPKR&&otherPKR.currExch)||exCurr||''):'';
+  const destCurrAmount=destAcct?(Number((destForeignLeg&&destForeignLeg.amount)||(otherPKR&&otherPKR.currAmount))||''):'';
+  const destRate=destAcct?(Number(otherPKR&&otherPKR.rate)||(destCurrAmount?roundRate((Number(base.amount)||0)/Number(destCurrAmount)):0)):0;
+  const counterAcct=destAcct||null;
+  const counterMain=(counterAcct&&!isCurrencyAcct(counterAcct))?String(counterAcct.name||''):'';
   const exchTxt=exchTextFor(exAmt,exCurr,exRate);
+  const tm=base.time||(base.updatedAt?(function(){const d=new Date(base.updatedAt);return isNaN(d)?'':String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')})():nowHM());
   let note='';
   try{note=detailNote(base.detail,base.entryType,base.darak,counterMain,base.hawalaNo,[],exchTxt)}catch(e){note=''}
-  const isAed=String(exCurr||'')==='AED';
-  const destNonCur=!!dest&&!isCurrencyAcct(dest);
-  const destExtra=destNonCur?work.find(x=>x.accountId===dest.id&&!x.currExch&&String(x.currency||'')!==String(base.currency||'')&&x.entryType===base.entryType):null;
-  const useCust=isAed&&!!destExtra&&String(destExtra.currency||'')==='AED'&&!office;
-  const include2nd=!isAed&&!!destExtra&&!office;
   _entry={mode:'editGroup',exchange:true,groupIds:legs.map(x=>x.id),origGroup:JSON.parse(JSON.stringify(legs)),
     txnId:base.id,pairTxnId:null,accountId:base.accountId,entryType:base.entryType||JAMA,
     date:String(base.date||todayLocalIso()),time:tm,page:String(base.pageNo||autoPageNo(base.date,base.accountId)),
     currency:base.currency||'PKR',amount:String(Number(base.amount)||''),
-    darak:base.darak||legDarak(base.entryType),hawala:'',detail:note,partyId:dest?dest.id:'',
-    currExch:String(exCurr||''),currAmount:String(Number(exAmt)||(mainForeign?Number(mainForeign.amount):'')||''),
-    rate:String(Number(exRate)||''),destCurrAmount:String(destCurrAmount||''),destRate:String(destRate||''),
-    aedOfficeId:office?office.id:'',aedUseOffice:isAed?!!office:aedOfficeEnabled(),aedUseCust:useCust,include2ndPair:include2nd,
+    darak:base.darak||legDarak(base.entryType),hawala:'',detail:note,partyId:destAcct?destAcct.id:'',
+    currExch:String(exCurr||''),currAmount:String(Number(exAmt)||(mainForeignLeg?Number(mainForeignLeg.amount):'')||''),
+    rate:String(Number(exRate)||''),destCurrAmount:String(bothCurrency?destCurrAmount:''),destRate:String(bothCurrency?destRate:''),
+    aedOfficeId:targetAcct?targetAcct.id:'',aedUseOffice:isAed?useOffice:aedOfficeEnabled(),
+    aedUseCust:useCust,include2ndPair:include2nd,
     orig:JSON.parse(JSON.stringify(base)),origSib:null};
   paintEntry();
   openModal('m-tx');
@@ -7136,12 +7165,8 @@ function paintEntry(){
   if($('#txmPartyNote')){
     let pn='';
     if(exch&&!cross){
-      const x=exchangePlan(),n=exchangeLegCount();
-      const off=(x.useOffice&&x.office)?(' + AED office '+(x.office.name||'')):'';
-      if(p&&partyCur&&mainCur)pn=n+' entries: PKR + '+x.currExch+' here, PKR + '+x.destLinked+' on '+p.name+off+'.';
-      else if(p&&mainCur)pn=n+' entries: PKR on both accounts and '+x.currExch+' on '+a.name+off+'.';
-      else if(p&&partyCur)pn=n+' entries: PKR on both accounts and '+x.destLinked+' on '+p.name+off+'.';
-      else if(mainCur)pn=n+' entries on this account: PKR and '+(x.currExch||'currency')+off+'.';
+      const n=exchangeLegCount();
+      pn=n+' '+(n===1?'entry':'entries')+' · '+(p?('second account '+p.name):'this account only')+'.';
     }
     $('#txmPartyNote').textContent=pn;
   }
@@ -7191,8 +7216,8 @@ function paintEntry(){
       }else{rn.style.display='none';rn.textContent=''}
     }
     const dw=$('#txmDestExchWrap');
-    if(dw)dw.style.display=(p&&partyCur)?'block':'none';
-    if(p&&partyCur){
+    if(dw)dw.style.display=(p&&partyCur&&mainCur)?'block':'none';
+    if(p&&partyCur&&mainCur){
       const dl=exchangeDestLinked(a,p,_entry.currExch);
       const same=!!_entry.currExch&&dl===_entry.currExch;
       if(same)_entry.destCurrAmount=_entry.currAmount;
@@ -7211,53 +7236,64 @@ function paintEntry(){
         drn.textContent=(pkr>0&&daN>0)?('Second rate: '+fmtN(roundAmt(pkr/daN))+' '+(_entry.currency||'PKR')+' per 1 '+dl):'';
       }
     }
+    const xp=exchangePlan();
+    const aedUi=!!xp.aedMode;
     const aw=$('#txmAedWrap');
-    const aedMode=_entry.currExch==='AED';
-    if(aw)aw.style.display=aedMode?'block':'none';
-    const aedCustOk=aedMode&&!!p&&!partyCur;
+    if(aw)aw.style.display=aedUi?'block':'none';
+    const aedCustOk=!!(xp.aedMode&&p);
     if(!aedCustOk)_entry.aedUseCust=false;
     const useCust=!!(aedCustOk&&_entry.aedUseCust);
     const cw=$('#txmAedCustWrap');
     if(cw)cw.style.display=aedCustOk?'flex':'none';
     if($('#txmAedCust'))$('#txmAedCust').checked=useCust;
-    if($('#txmAedCustText'))$('#txmAedCustText').textContent=p?('Book the AED leg to '+p.name+' instead of the office'):'Book the AED leg to the second account';
-    if(aedMode){
-      const offices=aedOfficeAccounts();
-      const use=_entry.aedUseOffice!==false&&!useCust;
-      const cb=$('#txmAedUseOffice');if(cb)cb.checked=_entry.aedUseOffice!==false;
-      if(use&&(!_entry.aedOfficeId||!offices.some(o=>o.id===_entry.aedOfficeId)))_entry.aedOfficeId=offices.length?offices[0].id:'';
-      const fld=$('#txmAedOfficeField');if(fld)fld.style.display=use?'':'none';
+    if($('#txmAedCustText'))$('#txmAedCustText').textContent=p?('Book the AED leg to '+p.name+' instead of the office/selected account'):'Book the AED leg to the second account';
+    if(aedUi){
+      const targets=aedTargetAccounts();
+      const officeMode=_entry.aedUseOffice!==false;
+      const cb=$('#txmAedUseOffice');if(cb)cb.checked=officeMode;
+      let target=useCust?p:(_entry.aedOfficeId?getAcc(_entry.aedOfficeId):null);
+      if(!useCust){
+        if(!target||!targets.some(t=>String(t.id)===String(target.id)))target=targets[0]||null;
+        _entry.aedOfficeId=target?target.id:'';
+      }
+      const fld=$('#txmAedOfficeField');if(fld)fld.style.display=useCust?'none':'';
+      const lbl=document.querySelector('#txmAedOfficeField label');if(lbl)lbl.textContent=officeMode?'AED office *':'AED account *';
       const sel=$('#txmAedOffice');
       if(sel){
-        sel.innerHTML=offices.length?offices.map(o=>'<option value="'+esc(o.id)+'"'+(o.id===_entry.aedOfficeId?' selected':'')+'>'+esc(o.name||'AED office')+'</option>').join(''):'<option value="">— no AED office —</option>';
+        sel.innerHTML=targets.length?targets.map(t=>'<option value="'+esc(t.id)+'"'+(String(t.id)===String(_entry.aedOfficeId)?' selected':'')+'>'+esc(t.name||'')+(isBranchAcct(t)&&String(t.linkedCurrency||'')==='AED'?' (office)':'')+'</option>').join(''):'<option value="">— none —</option>';
         sel.value=_entry.aedOfficeId||'';
-        sel.disabled=!use||!offices.length;
+        sel.disabled=useCust||!targets.length;
       }
       const anote=$('#txmAedNote');
       if(anote){
         if(useCust){anote.style.color='';anote.textContent='The AED leg goes to '+((p&&p.name)||'the second account')+'.';}
-        else if(_entry.aedUseOffice===false){anote.style.color='';anote.textContent='AED stays in this book — no office routing.';}
-        else if(!offices.length){anote.style.color='var(--bad)';anote.textContent='No AED office branch account. Add one in Accounts → + New Account (type Branch, linked currency AED).';}
-        else{anote.style.color='';anote.textContent='AED entries route through '+((getAcc(_entry.aedOfficeId)||offices[0]).name||'the AED office')+'.';}
+        else if(!target){anote.style.color='var(--bad)';anote.textContent=officeMode?'No AED office account. Add a branch account with linked currency AED.':'No AED account to book the leg to.';}
+        else{anote.style.color='';anote.textContent=(officeMode?'AED entries route through ':'AED entries book to ')+String(target.name||'the selected account')+'.';}
       }
     }
-    const pairOk=exch&&!!p&&!partyCur&&_entry.currExch!=='AED';
+    const pairOk=exch&&!!p&&!xp.bothCurrency&&!xp.aedMode;
     if(!pairOk)_entry.include2ndPair=false;
     const pw=$('#txmPairWrap');
     if(pw)pw.style.display=pairOk?'flex':'none';
     if($('#txmPair'))$('#txmPair').checked=!!(pairOk&&_entry.include2ndPair);
-    if($('#txmPairText'))$('#txmPairText').textContent=p?('Also book '+(_entry.currExch||'the currency')+' '+fmtN(Number(_entry.currAmount)||0)+' on '+p.name):'Add the foreign amount to the second account too';
+    if($('#txmPairText')){
+      const pairTarget=xp.isCustomerToCurrency?a:p;
+      $('#txmPairText').textContent=pairTarget?('Also book '+(_entry.currExch||'the currency')+' '+fmtN(Number(_entry.currAmount)||0)+' on '+pairTarget.name):'Add the foreign amount to the second account too';
+    }
     const hint=$('#txmExchHint');
     if(hint){
       const n=exchangeLegCount();
-      const xp=exchangePlan();
-      const off=(xp.useOffice&&xp.office)?(' + AED office '+(xp.office.name||'')):'';
-      const extra=(xp.useCust&&xp.p)?(' + AED on '+xp.p.name):(xp.include2ndPair&&xp.p?(' + '+xp.currExch+' on '+xp.p.name):'');
-      if(p&&partyCur&&mainCur)hint.textContent=n+' entries: PKR and '+( _entry.currExch||'currency')+' here, PKR and '+exchangeDestLinked(a,p,_entry.currExch)+' on '+p.name+off+extra+'.';
-      else if(p&&mainCur)hint.textContent=n+' entries: PKR on both accounts and '+( _entry.currExch||'currency')+' on '+a.name+off+extra+'.';
-      else if(p&&partyCur)hint.textContent=n+' entries: PKR on both accounts and '+exchangeDestLinked(a,p,_entry.currExch)+' on '+p.name+off+extra+'.';
-      else if(mainCur)hint.textContent=n+' entries: PKR and '+( _entry.currExch||'currency')+' on this account'+off+extra+'.';
-      else hint.textContent='';
+      if(xp.aedMode){
+        const t=xp.aedTarget;
+        const tail=t?(' + '+(xp.useOffice?'AED office ':'AED ')+String(t.name||'')):'';
+        hint.textContent=n+' '+(n===1?'entry':'entries')+': PKR'+(p?' on both accounts':' here')+' and AED on '+(a&&a.name?a.name:'this account')+tail+'.';
+      }else{
+        const parts=[];
+        parts.push('PKR '+(p?'on both accounts':'on this account'));
+        if(xp.mainForeign)parts.push((_entry.currExch||'currency')+' on '+(a&&a.name?a.name:'this account'));
+        if(xp.destForeign&&p)parts.push((xp.bothCurrency?xp.destLinked:_entry.currExch)+' on '+p.name);
+        hint.textContent=n+' '+(n===1?'entry':'entries')+': '+parts.join(' + ')+'.';
+      }
     }
   }
   const cpName=_entry.counterpartId?_entry.counterpartName:'';
@@ -7389,7 +7425,7 @@ function entryCalcExchange(){
   _entry.rate=r?String(r):'';
   _entry.amount=pkr?String(pkr):'';
   if($('#txmAmt'))$('#txmAmt').value=pkr?String(pkr):'';
-  if(p&&isCurrencyAcct(p)){
+  if(p&&isCurrencyAcct(p)&&isCurrencyAcct(a)){
     const dl=exchangeDestLinked(a,p,_entry.currExch);
     const same=!!_entry.currExch&&dl===_entry.currExch;
     if(same)da=ca;
@@ -7454,38 +7490,35 @@ function entryPreview(){
   if(_entry.exchange&&!cross){
     const x=exchangePlan();
     if(x.currExch&&x.currAmount>0){
-      if(x.mainCur&&a){
+      if(x.mainForeign&&a){
         const et=_entry.entryType===JAMA?BANAM:JAMA;
         const bx=accStat(a.id,x.currExch).bal;
         const ax=bx+(et===JAMA?x.currAmount:-x.currAmount);
         lines.push('<div class="tpl"><b>'+esc(a.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+esc(x.currExch)+' '+fmtN(x.currAmount)+'</span></div>');
         lines.push('<div class="tpd">'+esc(x.currExch)+' balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
       }
-      if(x.destCur&&x.p&&x.destCurrAmount>0){
-        const et=_entry.entryType;
-        const bx=accStat(x.p.id,x.destLinked).bal;
-        const ax=bx+(et===JAMA?x.destCurrAmount:-x.destCurrAmount);
-        lines.push('<div class="tpl"><b>'+esc(x.p.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+esc(x.destLinked)+' '+fmtN(x.destCurrAmount)+'</span></div>');
-        lines.push('<div class="tpd">'+esc(x.destLinked)+' balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
+      if(x.destForeign&&x.p){
+        const cur=x.bothCurrency?x.destLinked:x.currExch;
+        const amt=x.bothCurrency?x.destCurrAmount:x.currAmount;
+        if(amt>0){
+          const et=_entry.entryType;
+          const bx=accStat(x.p.id,cur).bal;
+          const ax=bx+(et===JAMA?amt:-amt);
+          lines.push('<div class="tpl"><b>'+esc(x.p.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+esc(cur)+' '+fmtN(amt)+'</span></div>');
+          lines.push('<div class="tpd">'+esc(cur)+' balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
+        }
       }
-      if(x.useOffice&&x.office&&x.currAmount>0){
+      if(x.aedMode&&x.aedTarget){
+        const t=x.aedTarget;
         const et=_entry.entryType;
-        const bx=accStat(x.office.id,'AED').bal;
+        const bx=accStat(t.id,'AED').bal;
         const ax=bx+(et===JAMA?x.currAmount:-x.currAmount);
-        lines.push('<div class="tpl"><b>'+esc(x.office.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+'AED '+fmtN(x.currAmount)+'</span></div>');
-        lines.push('<div class="tpd">AED office balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
-      }
-      if((x.useCust||x.include2ndPair)&&x.p&&x.currAmount>0){
-        const cur=x.useCust?'AED':x.currExch;
-        const et=_entry.entryType;
-        const bx=accStat(x.p.id,cur).bal;
-        const ax=bx+(et===JAMA?x.currAmount:-x.currAmount);
-        lines.push('<div class="tpl"><b>'+esc(x.p.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+esc(cur)+' '+fmtN(x.currAmount)+'</span></div>');
-        lines.push('<div class="tpd">'+esc(cur)+' balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
+        lines.push('<div class="tpl"><b>'+esc(t.name||'')+'</b><span class="'+(et===JAMA?'ok':'bad')+'">'+(et===JAMA?'+':'−')+'AED '+fmtN(x.currAmount)+'</span></div>');
+        lines.push('<div class="tpd">AED balance: '+esc(fmtN(bx))+' → <b>'+esc(fmtN(ax))+'</b></div>');
       }
     }
     const sell=_entry.entryType===JAMA;
-    lines.push('<div class="tpd">'+(sell?'Sell ':'Buy ')+esc(fmtN(x.currAmount))+' '+esc(x.currExch||'—')+' @ '+esc(fmtN(x.rate))+' · '+esc(x.base)+' '+esc(fmtN(Number(_entry.amount)||0))+(x.destCur&&x.destCurrAmount>0?' · second '+esc(x.destLinked)+' '+esc(fmtN(x.destCurrAmount)):'')+(x.useOffice&&x.office?' · office '+esc(x.office.name||''):'')+'</div>');
+    lines.push('<div class="tpd">'+(sell?'Sell ':'Buy ')+esc(fmtN(x.currAmount))+' '+esc(x.currExch||'—')+' @ '+esc(fmtN(x.rate))+' · '+esc(x.base)+' '+esc(fmtN(Number(_entry.amount)||0))+(x.bothCurrency&&x.destCurrAmount>0?' · second '+esc(x.destLinked)+' '+esc(fmtN(x.destCurrAmount)):'')+(x.aedMode&&x.aedTarget?' · '+(x.useOffice?'office ':'')+esc(x.aedTarget.name||''):'')+'</div>');
   }
   const after=before+sgn*amt;
   lines.push('<div class="tpd">Page '+esc(pg||'—')+' · '+esc(fdate(dt))+' · '+esc(tm||'')+'<br>Balance: '+esc(fmtN(before))+' → <b>'+esc(fmtN(after))+'</b>'+(det?'<br>Detail: '+esc(det):'')+(hw?'<br>Hawala #'+esc(hw):'')+'</div>');
@@ -7626,14 +7659,16 @@ function entryReadForm(){
   }
 }
 function buildExchangeLegs(plan,o){
-  const {a:main,p:dest,mainCur,destCur,base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,office,useOffice,useCust,include2ndPair}=plan;
+  const {a:main,p:dest,mainCur,destCur,bothCurrency,isCustomerToCurrency,isAed,aedMode,
+    base,currExch,currAmount,rate,destLinked,destCurrAmount,destRate,aedTarget,useOffice,useCust,mainForeign,destForeign}=plan;
   const et=o.entryType,opp=et===JAMA?BANAM:JAMA;
   const mainDarak=legDarak(et);
   const mainCounter=(dest&&!destCur)?String(dest.name||''):'';
   const destCounter=(main&&!mainCur)?String(main.name||''):'';
-  const foreignCounter=(useOffice&&office)?String(office.name||''):mainCounter;
+  const entry3Counter=(aedMode&&aedTarget)?String(aedTarget.name||''):(dest?String(dest.name||''):'');
+  const entry4Counter=String(main.name||'');
   const mainExch=exchTextFor(currAmount,currExch,rate);
-  const destExch=(destCur&&mainCur)?exchTextFor(destCurrAmount,destLinked,destRate):mainExch;
+  const destExch=bothCurrency?exchTextFor(destCurrAmount,destLinked,destRate):mainExch;
   const legs=[];
   const mk=(acct,et2,darak,currency,amount,ex,detail,hw)=>{
     const id=uidTxn(acct===main?'a':'b');
@@ -7650,30 +7685,24 @@ function buildExchangeLegs(plan,o){
     buildTxnDetail(et,mainDarak,mainCounter,'',o.note,'',mainExch));
   if(dest){
     mk(dest,opp,legDarak(opp),base,o.amount,
-      destCur?{currExch:destLinked,currAmount:destCurrAmount,rate:destRate}:null,
+      bothCurrency?{currExch:destLinked,currAmount:destCurrAmount,rate:destRate}:null,
       buildTxnDetail(opp,legDarak(opp),destCounter,'',o.note,'',destExch));
   }
-  if(mainCur){
+  if(mainForeign){
     mk(main,opp,o.darak||legDarak(et),currExch,currAmount,null,
-      (buildTxnDetail(opp,legDarak(opp),foreignCounter,'','','')+' په نغدو').trim());
+      (buildTxnDetail(opp,legDarak(opp),entry3Counter,'','','')+' په نغدو').trim());
   }
-  if(useCust&&dest){
-    mk(dest,et,o.darak||legDarak(et),'AED',currAmount,null,
-      buildTxnDetail(et,o.darak||legDarak(et),String(main.name||''),'',o.note,'',mainExch));
+  if(destForeign){
+    mk(dest,et,o.darak||legDarak(et),
+      bothCurrency?destLinked:currExch,
+      bothCurrency?destCurrAmount:currAmount,
+      bothCurrency?{rate:destRate||null}:null,
+      buildTxnDetail(et,legDarak(et),entry4Counter,'','','',bothCurrency?destExch:mainExch));
   }
-  if(include2ndPair&&dest){
-    mk(dest,et,o.darak||legDarak(et),currExch,currAmount,null,
-      buildTxnDetail(et,o.darak||legDarak(et),String(main.name||''),'',o.note,'',mainExch));
-  }
-  if(dest&&destCur){
-    mk(dest,et,o.darak||legDarak(et),destLinked,destCurrAmount,{rate:destRate||null},
-      buildTxnDetail(et,legDarak(et),destCounter,'','','',destExch));
-  }
-  if(useOffice&&office){
-    const oh=o.officeHawala||nextHawalaNum(office.id,'AED',et);
-    mk(office,et,o.darak||legDarak(et),'AED',currAmount,null,
-      buildTxnDetail(et,o.darak||legDarak(et),String(main.name||''),oh,o.note,'',mainExch),
-      oh);
+  if(aedMode&&aedTarget){
+    const oh=useOffice?(o.officeHawala||nextHawalaNum(aedTarget.id,'AED',et)):null;
+    mk(aedTarget,et,o.darak||legDarak(et),'AED',currAmount,null,
+      buildTxnDetail(et,o.darak||legDarak(et),entry4Counter,oh||'',o.note,'',mainExch),oh);
   }
   return legs;
 }
@@ -7702,7 +7731,7 @@ async function saveEntry(keepNext){
     const r=Number(_entry.rate)||0;
     if(!(ca>0)){toast('Enter the currency amount','err');return}
     if(!(r>0)){toast('Enter the exchange rate','err');return}
-    if(p&&isCurrencyAcct(p)){
+    if(p&&isCurrencyAcct(p)&&isCurrencyAcct(a)){
       const dl=exchangeDestLinked(a,p,_entry.currExch);
       if(!dl){toast('The second currency account has no linked currency','err');return}
       if(dl===_entry.currExch)_entry.destCurrAmount=String(ca);
@@ -7712,12 +7741,10 @@ async function saveEntry(keepNext){
     const down=dir&&dir.direction==='down';
     amt=roundAmt(down?ca/r:ca*r);
     _entry.amount=amt?String(amt):'';
-    if(_entry.currExch==='AED'&&_entry.aedUseOffice!==false&&!_entry.aedUseCust){
-      const offices=aedOfficeAccounts();
-      let office=_entry.aedOfficeId?getAcc(_entry.aedOfficeId):null;
-      if(!office||!isBranchAcct(office)||String(office.linkedCurrency||'')!=='AED')office=offices[0]||null;
-      if(!office){toast('Create an AED office first: New Account → Branch → linked AED','err');return}
-      _entry.aedOfficeId=office.id;
+    if(_entry.currExch==='AED'){
+      const pl=exchangePlan();
+      if(pl.aedMode&&!pl.aedTarget){toast('Pick the AED office/account','err');return}
+      if(pl.aedTarget&&!pl.useCust)_entry.aedOfficeId=pl.aedTarget.id;
     }
   }
   if(!_entry.date){toast('Pick a date','err');return}
@@ -7761,13 +7788,13 @@ async function saveEntry(keepNext){
     const plan=exchangePlan();
     const pairId='txn_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
     let officeHawala='';
-    if(_entry.mode==='editGroup'&&plan.useOffice&&plan.office){
-      const oldOff=(_entry.origGroup||[]).find(x=>x.accountId===plan.office.id&&x.currency==='AED'&&!x.currExch&&String(x.hawalaNo||'')!=='');
+    if(_entry.mode==='editGroup'&&plan.useOffice&&plan.aedTarget){
+      const oldOff=(_entry.origGroup||[]).find(x=>x.accountId===plan.aedTarget.id&&x.currency==='AED'&&!x.currExch&&String(x.hawalaNo||'')!=='');
       if(oldOff)officeHawala=String(oldOff.hawalaNo);
     }
-    if(plan.useOffice&&plan.office&&!officeHawala){
+    if(plan.useOffice&&plan.aedTarget&&!officeHawala){
       const mx=await Promise.race([
-        maxHawalaFor(plan.office.id,'AED',_entry.entryType),
+        maxHawalaFor(plan.aedTarget.id,'AED',_entry.entryType),
         new Promise(r=>setTimeout(()=>r(null),3000))
       ]);
       if(mx!=null)officeHawala=String(Number(mx)+1);
