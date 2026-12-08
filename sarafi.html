@@ -356,6 +356,11 @@ body.on-ledger .lastUpd{display:none}
 .bankpicked .bpch{flex:none;font-size:11.5px;font-weight:700;color:var(--acc);padding:6px 12px;border-radius:99px;background:var(--elev);border:1px solid var(--accSoftBrd)}
 .bankpicked .bpch:hover{background:var(--accSoft)}
 .acccard{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--brd);border-radius:16px;padding:11px 14px;cursor:pointer;direction:rtl}
+.acccard .accacts{display:flex;flex-direction:column;gap:5px;flex:none;margin-inline-start:4px}
+.acccard .acact{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:var(--card2);border:1px solid var(--brd);color:var(--mut)}
+.acccard .acact svg{width:14px;height:14px}
+.acccard .acact:hover{color:var(--acc);border-color:var(--accSoftBrd)}
+.acccard .acact.del:hover{color:var(--bad);border-color:rgba(225,29,72,.3)}
 .acccard:hover{border-color:rgba(8,145,178,.35);box-shadow:0 8px 22px rgba(16,24,40,.08)}
 #view-accounts .search{transition:none}
 #accFab .pill{transition:none}
@@ -1532,7 +1537,7 @@ html{scroll-behavior:auto!important}
     <div class="field"><label>Name *</label><input id="nacName" autocomplete="off" placeholder="Full name"></div>
     <div class="grid2">
       <div class="field"><label>Type *</label><select id="nacType" onchange="nacTypeChanged()"></select></div>
-      <div class="field" id="nacCurWrap"><label id="nacCurLbl">Linked currency</label><select id="nacCur"></select></div>
+      <div class="field" id="nacCurWrap"><label id="nacCurLbl">Linked currency</label><select id="nacCur" onchange="nacCurChanged()"></select></div>
     </div>
     <div id="nacRateWrap" style="display:none">
       <div class="grid2">
@@ -1548,7 +1553,11 @@ html{scroll-behavior:auto!important}
     <div class="field"><label>Note</label><input id="nacNote" autocomplete="off"></div>
     <p class="cpnote" id="nacHint" style="text-align:left"></p>
     <p class="cpnote" id="nacBranch" style="text-align:left"></p>
+    <div id="nacFixWrap" style="display:none;background:var(--accSoft);border:1px solid var(--accSoftBrd);border-radius:12px;padding:10px;margin:2px 0 10px">
+      <label class="aedtog" style="align-items:flex-start;margin:0;font-weight:500;line-height:1.6"><input type="checkbox" id="nacFixCurr"><span id="nacFixText"></span></label>
+    </div>
     <div class="mfoot" style="display:flex;gap:9px">
+      <button class="btn btn-dg" id="nacDelete" onclick="deleteAccountFromModal()" style="display:none">Delete</button>
       <button class="btn btn-g" onclick="closeModal('m-newacc')">Cancel</button>
       <button class="btn btn-p" id="nacSave" onclick="saveNewAccount()">Add Account</button>
     </div>
@@ -2297,9 +2306,20 @@ const AUTOSYNC_KEY='sarafi_autosync';
 const LASTMETA_KEY='sarafi_lastsync_meta';
 const SETTINGS_KEY='sarafi_settings_main';
 let EDITOR=false,AUTOSYNC=false,SYNCQ=[],_syncing=false,LASTMETA={at:'',err:''};
-let SETTINGS={currencies:[],names:{}};
+let SETTINGS={currencies:[],names:{},aedUseOffice:(function(){try{return localStorage.getItem('sarafi_aed_office')!=='0'}catch(e){return true}})()};
+function saveMainSettingsLocal(){
+  try{
+    if(SETTINGS.currencies.length){
+      const currencies=SETTINGS.currencies.map(c=>({code:c,name:SETTINGS.names[c]||''}));
+      localStorage.setItem(settingsKey(),JSON.stringify({currencies:currencies,aedUseOffice:SETTINGS.aedUseOffice!==false}));
+    }
+    localStorage.setItem('sarafi_aed_office',SETTINGS.aedUseOffice!==false?'1':'0');
+  }catch(e){}
+}
 function applyMainSettings(s,persist){
-  const list=Array.isArray(s&&s.currencies)?s.currencies:[];
+  if(!s)return;
+  if(typeof s.aedUseOffice==='boolean')SETTINGS.aedUseOffice=s.aedUseOffice;
+  const list=Array.isArray(s.currencies)?s.currencies:[];
   const codes=[],names={};
   list.forEach(c=>{
     const code=typeof c==='string'?c:((c&&c.code)||'');
@@ -2308,9 +2328,8 @@ function applyMainSettings(s,persist){
     const nm=(c&&typeof c==='object')?(c.name||''):'';
     if(nm)names[code]=nm;
   });
-  if(!codes.length)return;
-  SETTINGS={currencies:codes,names};
-  if(persist!==false){try{localStorage.setItem(settingsKey(),JSON.stringify({currencies:list}))}catch(e){}}
+  if(codes.length){SETTINGS.currencies=codes;SETTINGS.names=names}
+  if(persist!==false)saveMainSettingsLocal();
 }
 function loadMainSettings(){
   try{
@@ -2319,7 +2338,13 @@ function loadMainSettings(){
     if(s)applyMainSettings(s,false);
   }catch(e){}
 }
+function setAedUseOffice(v){
+  SETTINGS.aedUseOffice=!!v;
+  saveMainSettingsLocal();
+  queueAny([{type:'update',col:'settings',id:'main',data:{aedUseOffice:!!v}}]).catch(()=>{});
+}
 let _entry=null,_actTxnId=null;
+let _accEditId=null,_accOrigCurr='',_accFixCount=0;
 let branchSel='All',branchName='',typeSel='All',curSel='PKR';
 let curAccId=null,ledCurr='';let accListScroll=null;
 let rptSort='desc',allRptSort='desc',rptReturnScroll=0;
@@ -2958,7 +2983,11 @@ function accCard(a){
   const bals=all?accCardBals(a):[accCardBal(a)];
   const sub=[a.contact,a.city].filter(Boolean).join(' · ');
   const balHtml=bals.map(st=>'<div class="bal '+st.cls+'">'+money(st.code,st.val)+'</div>').join('');
-  return '<div class="acccard" onclick="openLedger(\''+a.id+'\')"><div class="ainfo"><h3>'+esc(a.name||'—')+'</h3>'+(sub?'<div class="ph">'+IC.phone+esc(sub)+'</div>':'')+'</div><div class="abal">'+(bals.length>1?'<div class="bals">'+balHtml+'</div>':balHtml)+'<div class="txc">'+esc(lastEntryOf(a.id))+'</div></div></div>';
+  const acts=(EDITOR&&!a.isSuperAdmin)?('<div class="accacts">'+
+    '<button type="button" class="acact" onclick="event.stopPropagation();openEditAccount(\''+a.id+'\')" title="Edit account"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></button>'+
+    '<button type="button" class="acact del" onclick="event.stopPropagation();askDeleteAccount(\''+a.id+'\')" title="Delete account"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg></button>'+
+    '</div>'):'';
+  return '<div class="acccard" onclick="openLedger(\''+a.id+'\')"><div class="ainfo"><h3>'+esc(a.name||'—')+'</h3>'+(sub?'<div class="ph">'+IC.phone+esc(sub)+'</div>':'')+'</div><div class="abal">'+(bals.length>1?'<div class="bals">'+balHtml+'</div>':balHtml)+'<div class="txc">'+esc(lastEntryOf(a.id))+'</div></div>'+acts+'</div>';
 }
 function renderAccounts(){
   renderBranchChips();
@@ -5053,6 +5082,49 @@ function addAccountLocal(a){
 function nacCurrencyList(){
   return (SETTINGS.currencies.length?SETTINGS.currencies.slice():CURRS.map(x=>x.code));
 }
+function acctCurrFixPlan(acctId,newCurr,origCurr){
+  const rows=DATA.txns.filter(t=>t&&t.deleted!==true&&t.accountId===acctId);
+  if(!rows.length)return {oldCurr:'',updates:[]};
+  let oldCurr=(origCurr&&origCurr!==newCurr)?origCurr:'';
+  if(!oldCurr){
+    const counts={};
+    rows.forEach(t=>{if(!t.currExch&&t.currency&&t.currency!==newCurr)counts[t.currency]=(counts[t.currency]||0)+1});
+    oldCurr=Object.keys(counts).sort((a,b)=>counts[b]-counts[a])[0]||'';
+  }
+  const updates=[];
+  rows.forEach(t=>{
+    if(t.currExch){
+      if(oldCurr&&t.currExch===oldCurr)updates.push({id:t.id,currExch:newCurr});
+    }else if(t.currency!==newCurr){
+      updates.push({id:t.id,currency:newCurr});
+    }
+  });
+  return {oldCurr,updates};
+}
+function refreshAccFixCount(){
+  _accFixCount=0;
+  const wrap=$('#nacFixWrap');
+  if(!wrap)return;
+  const type=$('#nacType')?$('#nacType').value:'';
+  const newCurr=$('#nacCur')?$('#nacCur').value:'';
+  if(!_accEditId||type!=='currency'||!newCurr){
+    wrap.style.display='none';
+    if($('#nacFixCurr'))$('#nacFixCurr').checked=false;
+    return;
+  }
+  const plan=acctCurrFixPlan(_accEditId,newCurr,_accOrigCurr);
+  _accFixCount=plan.updates.length;
+  if(!_accFixCount){
+    wrap.style.display='none';
+    if($('#nacFixCurr'))$('#nacFixCurr').checked=false;
+    return;
+  }
+  wrap.style.display='block';
+  if($('#nacFixText')){
+    const oldName=plan.oldCurr?curLabel(plan.oldCurr):'the old currency';
+    $('#nacFixText').textContent='This account has '+_accFixCount+' entr'+(_accFixCount===1?'y':'ies')+' saved in '+oldName+'. Tick to change them to '+curLabel(newCurr)+' and recalculate the balances.';
+  }
+}
 function nacTypeChanged(){
   if(!$('#nacType'))return;
   const t=$('#nacType').value;
@@ -5065,18 +5137,27 @@ function nacTypeChanged(){
       ? 'A branch account with linked currency AED is used as the UAE office for AED exchanges.'
       : (t==='currency'?'Currency accounts hold a foreign currency and can take خريد / فروش exchange entries.':'');
   }
+  refreshAccFixCount();
+}
+function nacCurChanged(){refreshAccFixCount()}
+function fillNacTypes(selected){
+  if(!$('#nacType'))return;
+  $('#nacType').innerHTML=ORDERED_TYPES.map(t=>'<option value="'+esc(t)+'"'+(String(t)===String(selected||'customer')?' selected':'')+'>'+esc(TYPE_LBL[t]||t)+(t==='currency'?' — currency':t==='branch'?' — branch / office':'')+'</option>').join('');
+}
+function fillNacCurrencies(selected){
+  if(!$('#nacCur'))return;
+  const list=nacCurrencyList();
+  const cur=String(selected||'');
+  if(cur&&list.indexOf(cur)<0)list.unshift(cur);
+  $('#nacCur').innerHTML='<option value="">— none —</option>'+list.map(c=>'<option value="'+esc(c)+'"'+(String(c)===cur?' selected':'')+'>'+esc(c)+(curLabel(c)?' — '+esc(curLabel(c)):'')+'</option>').join('');
 }
 function openNewAccount(){
   if(!EDITOR){toast('Turn on Editor mode in Settings first','err');return}
   const br=String(sessionBookBranch()||'');
   if(!br){toast('Choose a branch first','err');return}
-  const types=ORDERED_TYPES.slice();
-  if($('#nacType')){
-    $('#nacType').innerHTML=types.map(t=>'<option value="'+esc(t)+'"'+(t==='customer'?' selected':'')+'>'+esc(TYPE_LBL[t]||t)+(t==='currency'?' — currency':t==='branch'?' — branch / office':'')+'</option>').join('');
-  }
-  if($('#nacCur')){
-    $('#nacCur').innerHTML='<option value="">— none —</option>'+nacCurrencyList().map(c=>'<option value="'+esc(c)+'">'+esc(c)+(curLabel(c)?' — '+esc(curLabel(c)):'')+'</option>').join('');
-  }
+  _accEditId=null;_accOrigCurr='';_accFixCount=0;
+  fillNacTypes('customer');
+  fillNacCurrencies('');
   if($('#nacName'))$('#nacName').value='';
   if($('#nacRateMin'))$('#nacRateMin').value='';
   if($('#nacRateMax'))$('#nacRateMax').value='';
@@ -5084,43 +5165,134 @@ function openNewAccount(){
   if($('#nacContact'))$('#nacContact').value='';
   if($('#nacCity'))$('#nacCity').value='';
   if($('#nacNote'))$('#nacNote').value='';
-  if($('#nacSave'))$('#nacSave').disabled=false;
+  if($('#nacFixCurr'))$('#nacFixCurr').checked=false;
+  if($('#nacSave')){ $('#nacSave').disabled=false; $('#nacSave').textContent='Add Account'; }
+  if($('#nacDelete'))$('#nacDelete').style.display='none';
   if($('#nacBranch'))$('#nacBranch').textContent='Created in '+br+'.';
+  const ttl=document.querySelector('#m-newacc .mhead h3');if(ttl)ttl.textContent='New Account';
   nacTypeChanged();
   openModal('m-newacc');
+}
+function openEditAccount(id){
+  if(!EDITOR){toast('Turn on Editor mode in Settings first','err');return}
+  const a=getAcc(id);
+  if(!a){toast('Account not found','err');return}
+  if(a.isSuperAdmin){toast('The super admin account cannot be edited here','err');return}
+  _accEditId=id;_accOrigCurr=String(a.linkedCurrency||'');_accFixCount=0;
+  fillNacTypes(a.type||'customer');
+  fillNacCurrencies(a.linkedCurrency||'');
+  if($('#nacName'))$('#nacName').value=String(a.name||'');
+  if($('#nacRateMin'))$('#nacRateMin').value=a.rateMin!=null?String(a.rateMin):'';
+  if($('#nacRateMax'))$('#nacRateMax').value=a.rateMax!=null?String(a.rateMax):'';
+  if($('#nacDirection'))$('#nacDirection').value=a.direction==='down'?'down':'up';
+  if($('#nacContact'))$('#nacContact').value=String(a.contact||'');
+  if($('#nacCity'))$('#nacCity').value=String(a.city||'');
+  if($('#nacNote'))$('#nacNote').value=String(a.note||'');
+  if($('#nacFixCurr'))$('#nacFixCurr').checked=false;
+  if($('#nacSave')){ $('#nacSave').disabled=false; $('#nacSave').textContent='Save Changes'; }
+  if($('#nacDelete'))$('#nacDelete').style.display='';
+  if($('#nacBranch'))$('#nacBranch').textContent='In '+(a.branch||sessionBookBranch()||'—')+'.';
+  const ttl=document.querySelector('#m-newacc .mhead h3');if(ttl)ttl.textContent='Edit Account';
+  nacTypeChanged();
+  openModal('m-newacc');
+}
+async function migrateAcctCurrency(acctId,newCurr,origCurr){
+  if(!acctId||!newCurr)return 0;
+  const plan=acctCurrFixPlan(acctId,newCurr,origCurr);
+  if(!plan.updates.length)return 0;
+  const now=new Date().toISOString();
+  const oldName=plan.oldCurr?curLabel(plan.oldCurr):'';
+  const newName=curLabel(newCurr);
+  const swap=s=>(oldName&&newName&&s)?String(s).split(oldName).join(newName):s;
+  const byId={};plan.updates.forEach(u=>byId[u.id]=u);
+  const pairIds={};
+  plan.updates.forEach(u=>{const t=DATA.txns.find(x=>x.id===u.id);if(t&&t.pairId)pairIds[t.pairId]=1});
+  const ops=[],audits=[];
+  DATA.txns.forEach(t=>{
+    if(!t)return;
+    const u=byId[t.id];
+    if(u){
+      const nt=Object.assign({},t,u,{updatedAt:now});
+      nt.detail=swap(nt.detail);
+      ops.push({type:'update',col:'txns',id:t.id,data:Object.assign({},u,{detail:nt.detail,updatedAt:now})});
+      audits.push(auditOp('edit',nt,t));
+    }else if(t.pairId&&pairIds[t.pairId]&&oldName&&t.detail&&String(t.detail).includes(oldName)){
+      const nt=Object.assign({},t,{detail:swap(t.detail),updatedAt:now});
+      ops.push({type:'update',col:'txns',id:t.id,data:{detail:nt.detail,updatedAt:now}});
+      audits.push(auditOp('edit',nt,t));
+    }
+  });
+  const ob=Object.assign({},DATA.ob[acctId]||{});
+  let moved=0;
+  Object.keys(ob).forEach(c=>{
+    if(c==='branch')return;
+    if(c!==newCurr){moved+=Number(ob[c])||0;delete ob[c]}
+  });
+  if(moved){
+    ob[newCurr]=(Number(ob[newCurr])||0)+moved;
+    ops.push({type:'set',col:'openingBals',id:acctId,data:Object.assign({id:acctId},ob)});
+  }
+  if(ops.length)await queueAny(ops.concat(audits));
+  return plan.updates.length;
 }
 async function saveNewAccount(){
   if(!EDITOR){toast('Turn on Editor mode in Settings first','err');return}
   const name=String(($('#nacName')||{}).value||'').trim();
   if(!name){toast('Enter an account name','err');return}
   const type=String(($('#nacType')||{}).value||'customer');
-  const linked=(type==='currency'||type==='branch')?String(($('#nacCur')||{}).value||''):'';
+  const linked=String(($('#nacCur')||{}).value||'');
   if(type==='currency'&&!linked){toast('Pick the linked currency','err');return}
   if(type==='branch'&&linked&&linked!=='AED'){toast('For a UAE office, link the branch to AED','err');return}
   const br=String(sessionBookBranch()||'');
   if(!br){toast('Choose a branch first','err');return}
-  const id='acct_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
-  const data={id:id,name:name,type:type,linkedCurrency:linked||null,
+  const editId=_accEditId;
+  const existing=editId?getAcc(editId):null;
+  if(editId&&!existing){toast('Account not found','err');return}
+  const id=editId||('acct_'+Date.now()+'_'+Math.random().toString(36).slice(2,7));
+  const data=Object.assign({},existing||{},{id:id,name:name,type:type,linkedCurrency:linked||null,
     rateMin:($('#nacRateMin')&&$('#nacRateMin').value)?Number(toNumStr($('#nacRateMin').value)):null,
     rateMax:($('#nacRateMax')&&$('#nacRateMax').value)?Number(toNumStr($('#nacRateMax').value)):null,
     direction:(($('#nacDirection')||{}).value)||'up',
     contact:String(($('#nacContact')||{}).value||'').trim(),
     city:String(($('#nacCity')||{}).value||'').trim(),
     note:String(($('#nacNote')||{}).value||'').trim(),
-    branch:br};
+    branch:(existing&&existing.branch)||br});
   const btn=$('#nacSave');if(btn)btn.disabled=true;
   try{
-    await queueAny([{type:'set',col:'accounts',id:id,data:data,_new:true}]);
+    await queueAny([{type:'set',col:'accounts',id:id,data:data,_new:!editId}]);
+    let fixed=0;
+    if(editId&&$('#nacFixCurr')&&$('#nacFixCurr').checked&&type==='currency'&&linked){
+      fixed=await migrateAcctCurrency(id,linked,_accOrigCurr);
+    }
     closeModal('m-newacc');
-    if(type==='currency')toast('Currency account added · queued for sync');
-    else if(type==='branch'&&linked==='AED')toast('AED office added · AED exchanges will route through it');
-    else toast('Account added · queued for sync');
+    const label=editId?'Account updated':(type==='currency'?'Currency account added':(type==='branch'&&linked==='AED'?'AED office added':'Account added'));
+    toast(label+(fixed?(' · '+fixed+' entries fixed'):'')+' · queued for sync');
     try{setCur('All');setType('All')}catch(e){}
     const sc=$('#accSearch');if(sc)sc.value='';
     if($('#view-accounts').classList.contains('active'))renderAccounts();
   }catch(e){
-    console.warn(e);toast('Could not add the account','err');if(btn)btn.disabled=false;
+    console.warn(e);toast(editId?'Could not update the account':'Could not add the account','err');if(btn)btn.disabled=false;
   }
+}
+function deleteAccountFromModal(){if(_accEditId)askDeleteAccount(_accEditId)}
+function askDeleteAccount(id){
+  if(!EDITOR){toast('Turn on Editor mode in Settings first','err');return}
+  const a=getAcc(id);
+  if(!a){toast('Account not found','err');return}
+  if(a.isSuperAdmin){toast('The super admin account cannot be deleted','err');return}
+  const n=DATA.txns.filter(t=>t&&t.deleted!==true&&t.accountId===id).length;
+  if(n){toast('This account has '+n+' entr'+(n===1?'y':'ies')+' — delete them first','err');return}
+  const ob=DATA.ob[id]||{};
+  if(Object.keys(ob).some(c=>c!=='branch'&&Number(ob[c])!==0)){
+    toast('This account has an opening balance — clear it first','err');return;
+  }
+  openConfirm('Delete account?','Delete '+String(a.name||'this account')+'? This cannot be undone.',()=>{
+    queueAny([{type:'delete',col:'accounts',id:id,data:Object.assign({},a)}]).then(()=>{
+      closeModal('m-newacc');
+      toast('Account deleted · queued for sync');
+      if($('#view-accounts').classList.contains('active'))renderAccounts();
+    }).catch(e=>{console.warn(e);toast('Could not delete the account','err')});
+  },'Delete');
 }
 function addTxnLocal(t){
   if(!t||!t.id)return null;
@@ -6170,7 +6342,7 @@ function aedOfficeAccounts(){
   return DATA.accounts.filter(a=>a&&a.deleted!==true&&isBranchAcct(a)&&String(a.linkedCurrency||'')==='AED');
 }
 function aedOfficeEnabled(){
-  try{return localStorage.getItem('sarafi_aed_office')!=='0'}catch(e){return true}
+  return SETTINGS.aedUseOffice!==false;
 }
 function legDarak(et){return et===JAMA?'فروش':'خريد'}
 function curLabel(c){return SETTINGS.names[c]||((CURRS.find(x=>x.code===c)||{}).name||c||'')}
@@ -6414,6 +6586,12 @@ function stampOp(op){
   const d=op.data=op.data||{};
   const now=new Date().toISOString();
   const br=String(d.branch||sessionWriteBranch()||'');
+  if(op.col==='settings'){
+    d.updatedAt=now;
+    const a=actorSnap();
+    d.updatedBy=a.email;d.updatedByEmail=a.email;d.updatedByName=a.name;d.updatedByRole=a.role;
+    return op;
+  }
   if(op.type==='set'){
     if(!d.createdAt)d.createdAt=now;
     d.updatedAt=now;
@@ -6427,7 +6605,7 @@ function stampOp(op){
     if(!d.deletedAt)d.deletedAt=now;
     Object.assign(d,authorFields('deleted',br));
   }
-  if(br)d.branch=br;
+  if(br&&op.col!=='settings')d.branch=br;
   return op;
 }
 function auditOp(action,txn,before){
@@ -6452,11 +6630,11 @@ function auditOp(action,txn,before){
   return {type:'set',col:'auditLog',id,data};
 }
 function applyLocalOps(ops){
-  let changed=false,pendChanged=false,accChanged=false;
+  let changed=false,pendChanged=false,accChanged=false,obChanged=false;
   const s=getSession()||{};
   const scoped=s.mode==='branch';
   const bn=String(s.branchName||'');
-  const put=[],del=[],pput=[],pdel=[],aput=[],adel=[];
+  const put=[],del=[],pput=[],pdel=[],aput=[],adel=[],oput=[],odel=[];
   for(const op of ops){
     if(!op)continue;
     if(op.col==='txns'){
@@ -6504,6 +6682,19 @@ function applyLocalOps(ops){
         if(rec)aput.push(rec);
         accChanged=true;
       }
+    }else if(op.col==='openingBals'){
+      if(op.type==='delete'){
+        delete DATA.ob[op.id];
+        odel.push(op.id);
+      }else{
+        const d=Object.assign({},op.data||{});
+        delete d.id;
+        const clean={};
+        Object.keys(d).forEach(k=>{if(k==='branch'||/^[A-Z]{3}$/.test(k))clean[k]=d[k]});
+        DATA.ob[op.id]=clean;
+        oput.push(Object.assign({id:op.id},clean));
+      }
+      obChanged=true;
     }
   }
   // Keep the on-device cache in step with the screen. Without this, a synced
@@ -6515,13 +6706,15 @@ function applyLocalOps(ops){
     if(pdel.length)pdel.forEach(id=>idbDel('pending',id));
     if(aput.length)idbPut('accounts',aput.filter(Boolean));
     if(adel.length)adel.forEach(id=>idbDel('accounts',id));
+    if(oput.length)idbPut('ob',oput.filter(Boolean));
+    if(odel.length)odel.forEach(id=>idbDel('ob',id));
   }catch(e){}
   if(changed)DATA.txns=DATA.txns.filter(t=>t&&t.deleted!==true);
   if(accChanged){
     DATA.accounts=DATA.accounts.filter(a=>a&&a.deleted!==true)
       .sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
   }
-  if(changed||accChanged)buildIdx();
+  if(changed||accChanged||obChanged)buildIdx();
   if(pendChanged)updatePendingBadge();
 }
 function applyQueueLocal(){applyLocalOps(SYNCQ)}
@@ -7115,8 +7308,9 @@ function entryAedOfficeChanged(){
 }
 function entryAedToggle(){
   if(!_entry)return;
-  _entry.aedUseOffice=!!($('#txmAedUseOffice')&&$('#txmAedUseOffice').checked);
-  try{localStorage.setItem('sarafi_aed_office',_entry.aedUseOffice?'1':'0')}catch(e){}
+  const v=!!($('#txmAedUseOffice')&&$('#txmAedUseOffice').checked);
+  _entry.aedUseOffice=v;
+  setAedUseOffice(v);
   paintEntry();
 }
 function entryCalcExchange(){
