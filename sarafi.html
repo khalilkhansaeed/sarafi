@@ -3844,7 +3844,9 @@ async function runFetch(opts){
     _cpartyCache={};
     renderAll();
     updateStamp();
-    if(!opts.silent)toast('Data updated — '+DATA.accounts.length+' accounts · '+DATA.txns.length+' entries');
+    const repaired=await repairDeletedLinkLeftovers().catch(()=>0);
+    if(repaired)renderAll();
+    if(!opts.silent)toast('Data updated — '+DATA.accounts.length+' accounts · '+DATA.txns.length+' entries'+(repaired?' · fixed '+repaired+' leftover linked entr'+(repaired===1?'y':'ies'):''));
   }catch(e){
     console.warn('Fetch error',e);
     toast('Fetch failed: '+((e&&e.message)||'network error')+ ' — showing cached data','err');
@@ -5590,8 +5592,18 @@ async function previewDelete(p){
   const fromAcct=await resolveBranchAccount(p.fromBranch);
   const doc=await findCounterpart(p,target,fromAcct);
   if(!doc)return {items:[],changes:[],warn:'',note:'The counterpart entry is already gone. Accepting will close this request without changing your ledger.',ok:true,ctx:{fromAcct,doc:null,target,list:[]}};
-  const fullPair=p.fullPair===true||(p.fullPair===undefined&&Array.isArray(p.deletedDataList)&&p.deletedDataList.length>1);
-  const list=fullPair?await findPairTxns(doc,target):[doc];
+  // A cross-branch hawala is one logical entry. The receiving book can hold more
+  // than one leg for it (the branch account plus a customer leg), so accepting a
+  // delete must remove every leg it created — not just the first match.
+  const list=await findPairTxns(doc,target);
+  if(p.linkedFromTxnId){
+    (DATA.txns||[]).forEach(t=>{
+      if(!t||t.deleted===true||!t.id)return;
+      if(String(t.linkedFromTxnId||'')!==String(p.linkedFromTxnId))return;
+      if(String(t.branch||'')!==target)return;
+      if(!list.some(x=>x.id===t.id))list.push(t);
+    });
+  }
   const items=list.map(t=>{
     const b=accStat(t.accountId,t.currency).bal;
     return pvItem('delete',(getAcc(t.accountId)||{}).name||t.accountId,t.entryType,t.currency,t.amount,b,b-pvDelta(t.entryType,t.amount),{detail:t.detail,date:t.date,pageNo:t.pageNo,hawalaNo:t.hawalaNo});
@@ -5907,6 +5919,36 @@ function execDeleteDecline(p,pv,now){
     auditPending('add',cancel,null),
     auditPending('edit',Object.assign({},p,{status:'rejected'}),p)
   ];
+}
+/* Older accepted delete requests only removed the branch leg of a cross-branch
+   hawala and could leave its customer leg behind. Reconcile those leftovers:
+   any live entry that belongs to a hawala whose delete request was accepted is
+   deleted locally and queued for Firestore. */
+async function repairDeletedLinkLeftovers(){
+  const s=getSession();if(!s)return 0;
+  const myBranch=s.mode==='branch'?String(s.branchName||''):String(branchName||'');
+  if(!myBranch)return 0;
+  const now=new Date().toISOString();
+  const seen=new Set(),ops=[];
+  (PENDING||[]).forEach(p=>{
+    if(!p||p.type!=='delete'||p.status!=='accepted'||!p.linkedFromTxnId)return;
+    if(String(p.toBranchAccountName||'')!==myBranch)return;
+    const target=String(p.toBranchAccountName||'');
+    const keepId=String((p.deletedData&&p.deletedData.id)||'');
+    (DATA.txns||[]).forEach(t=>{
+      if(!t||t.deleted===true||!t.id||seen.has(t.id))return;
+      if(String(t.linkedFromTxnId||'')!==String(p.linkedFromTxnId))return;
+      if(String(t.branch||'')!==target)return;
+      if(t.id===keepId)return;
+      seen.add(t.id);
+      const del=Object.assign({},t,{deleted:true,deletedAt:now,updatedAt:now});
+      ops.push({type:'delete',col:'txns',id:t.id,data:del});
+      ops.push(auditOp('delete',Object.assign({},t,{deleted:true}),t));
+    });
+  });
+  if(!ops.length)return 0;
+  await queueAny(ops);
+  return seen.size;
 }
 async function execCancelAccept(p,pv,now){
   const ops=[];
@@ -8387,6 +8429,7 @@ async function boot(){
       renderTypeChips();
     }
     applyQueueLocal();
+    if(navigator.onLine)repairDeletedLinkLeftovers().catch(()=>{});
     renderDashboard();
     renderAccounts();
     updatePendingBadge();
