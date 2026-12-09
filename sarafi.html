@@ -1158,6 +1158,18 @@ html{scroll-behavior:auto!important}
 #m-tx .mfoot{flex:none;position:static;margin:0;padding:10px 16px calc(12px + env(safe-area-inset-bottom));background:var(--card);border-top:1px solid var(--brd);z-index:2}
 #m-tx .mfoot .btn{padding:10px 10px;font-size:12.5px}
 @media(min-width:861px){#m-tx .mbody{padding:18px 24px 22px}}
+
+/* ---------- fetch range picker ---------- */
+#fetchBtn{touch-action:manipulation;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.frnote{font-size:11.5px;color:var(--mut);line-height:1.55;margin:-4px 0 11px}
+.frquick{display:flex;flex-wrap:wrap;gap:7px;margin:0 0 13px}
+.frchip{padding:8px 13px;border-radius:99px;border:1px solid var(--brd);background:var(--card2);color:var(--mut);font:inherit;font-size:12px;font-weight:700;cursor:pointer;transition:.18s}
+.frchip:hover{color:var(--txt);border-color:var(--accSoftBrd)}
+.frchip.on{background:var(--accSoft);color:var(--acc);border-color:var(--accSoftBrd)}
+.frsep{display:flex;align-items:center;gap:10px;margin:2px 0 12px;color:var(--mut2);font-size:9.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase}
+.frsep:before,.frsep:after{content:'';flex:1;height:1px;background:var(--brd)}
+.frrow{display:flex;gap:9px}
+.frrow .field{flex:1;margin:0}
 </style>
 </head>
 <body>
@@ -1175,7 +1187,7 @@ html{scroll-behavior:auto!important}
       <button class="btn btn-g" id="syncBtn" onclick="openSyncSheet()" title="Unsynced changes on this device">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16.5a4 4 0 0 0-.9-7.9 6 6 0 0 0-11.6 1.6A3.5 3.5 0 0 0 6 17"/><polyline points="8 13 12 9 16 13"/><line x1="12" y1="9" x2="12" y2="20"/></svg><span class="spinner"></span><span class="lbl">Sync</span><span class="syncbadge" id="syncCount">0</span>
       </button>
-      <button class="btn btn-g" id="fetchBtn" onclick="runFetch()" title="Pull latest data from Firestore">
+      <button class="btn btn-g" id="fetchBtn" title="Pull latest data from Firestore — long-press for a date range">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 17.58A5 5 0 0 0 18 8h-1.26A8 8 0 1 0 4 16.25"/><polyline points="16 16 12 20 8 16"/><line x1="12" y1="20" x2="12" y2="10"/></svg><span class="spinner"></span><span class="lbl">Fetch</span>
       </button>
     </div>
@@ -1596,6 +1608,31 @@ html{scroll-behavior:auto!important}
     <div class="mfoot" style="display:flex;gap:9px">
       <button class="btn btn-g" onclick="closeModal('m-sync')">Close</button>
       <button class="btn btn-p" id="syncNowBtn" onclick="syncNow()">Sync now</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="m-fetch">
+  <div class="ovl" onclick="closeModal('m-fetch')"></div>
+  <div class="sheet" style="max-width:430px">
+    <div class="mhead"><h3>Fetch range</h3><button class="x" onclick="closeModal('m-fetch')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+    <p class="frnote" id="fetchRangeNote"></p>
+    <div class="frquick" id="fetchQuick">
+      <button type="button" class="frchip" data-h="24" onclick="pickFetchRange(24)">Last 24 hours</button>
+      <button type="button" class="frchip" data-h="72" onclick="pickFetchRange(72)">Last 3 days</button>
+      <button type="button" class="frchip" data-h="168" onclick="pickFetchRange(168)">Last 7 days</button>
+      <button type="button" class="frchip" data-h="720" onclick="pickFetchRange(720)">Last 30 days</button>
+      <button type="button" class="frchip" data-h="0" onclick="pickFetchFull()">Everything</button>
+    </div>
+    <div class="frsep"><span>or pick a date &amp; time</span></div>
+    <div class="frrow">
+      <div class="field"><label>From date</label><input type="date" id="frDate"></div>
+      <div class="field"><label>From time</label><input type="time" id="frTime" value="00:00"></div>
+    </div>
+    <p class="frnote" id="frHint"></p>
+    <div class="mfoot" style="display:flex;gap:9px">
+      <button class="btn btn-g" onclick="closeModal('m-fetch')">Cancel</button>
+      <button class="btn btn-p" id="frGoBtn" onclick="fetchFromRange()">Fetch</button>
     </div>
   </div>
 </div>
@@ -3675,15 +3712,26 @@ async function runFetch(opts){
       const ss=await fdb.collection('settings').doc('main').get();
       if(ss&&ss.exists)applyMainSettings(ss.data(),true);
     }catch(e){console.warn('settings fetch failed',e)}
-    const lfRaw=localStorage.getItem(lfKey())||'';
-    const incremental=!!(lfRaw&&DATA.txns.length>0);
+    const lfStored=localStorage.getItem(lfKey())||'';
+    const lfStoredMs=Date.parse(lfStored||'');
+    // A last-fetch marker in the future (bad device clock, clock changed) blocks
+    // every incremental pull. Detect it and re-pull a recent window instead of
+    // trusting it; a long-press on Fetch also lets the user pick a start point.
+    const lfFuture=!!lfStored&&!isNaN(lfStoredMs)&&lfStoredMs>Date.now()+120000;
+    let lfRaw=opts.full?'':(opts.since?String(opts.since):(lfFuture?new Date(Date.now()-7*864e5).toISOString():lfStored));
+    const incremental=!opts.full&&!!(lfRaw&&DATA.txns.length>0);
+    // Overlap a few minutes so an entry written by a device whose clock is a
+    // little behind is still picked up. Re-reading ids is safe (merged by id).
+    let sinceQ=lfRaw;
+    const lfQMs=Date.parse(lfRaw||'');
+    if(incremental&&!isNaN(lfQMs))sinceQ=new Date(lfQMs-5*60000).toISOString();
     let accNew=[],txnDocs=[],obDocs=[],pendingDocs=[];
     if(superMode){
       // Super admin: everything, every branch.
       const accDocs=await readAllDocs('accounts',q=>q.orderBy('name'));
       if(!accDocs.length&&DATA.accounts.length)throw new Error('no data received (offline?)');
       accNew=accDocs.filter(a=>a&&a.deleted!==true&&a.isSuperAdmin!==true);
-      if(incremental)txnDocs=await readAllDocs('txns',q=>q.where('updatedAt','>',lfRaw).orderBy('updatedAt','desc'));
+      if(incremental)txnDocs=await readAllDocs('txns',q=>q.where('updatedAt','>',sinceQ).orderBy('updatedAt','desc'));
       else txnDocs=await readAllDocs('txns',q=>q.orderBy('date','desc'));
       obDocs=await readAllDocs('openingBals',q=>q.orderBy('id'));
       try{pendingDocs=await readAllDocs('pendingTxns',q=>q.orderBy('date','desc'))}catch(e){console.warn('pending fetch failed',e)}
@@ -3709,7 +3757,7 @@ async function runFetch(opts){
       const ownIds=[...map.keys()].filter(Boolean);
       if(incremental){
         try{
-          txnDocs=await readAllDocs('txns',q=>q.where('updatedAt','>',lfRaw).orderBy('updatedAt','desc'));
+          txnDocs=await readAllDocs('txns',q=>q.where('updatedAt','>',sinceQ).orderBy('updatedAt','desc'));
           // Match the full-fetch query scope exactly: only this branch's entries.
           txnDocs=txnDocs.filter(t=>t&&String(t.branch||'')===bName);
         }catch(e){
@@ -3806,6 +3854,58 @@ async function runFetch(opts){
     if(sp)sp.style.display='';
     updateStamp();
   }
+}
+
+/* ---------- fetch range picker (long-press Fetch) ---------- */
+function openFetchRange(){
+  if(_fetching){toast('A fetch is already running','inf');return}
+  const lf=localStorage.getItem(lfKey())||'';
+  const note=$('#fetchRangeNote');
+  if(note){
+    if(lf){
+      const dt=new Date(lf);
+      note.textContent=isNaN(dt)?('Last fetch: '+lf):('Last fetch: '+dt.toLocaleString());
+    }else note.textContent='No fetch marker on this device yet — a full pull will run.';
+  }
+  const d=$('#frDate'),t=$('#frTime');
+  if(d)d.value=todayLocalIso();
+  if(t)t.value='00:00';
+  paintFetchQuick(24);
+  const hint=$('#frHint');if(hint)hint.textContent='';
+  openModal('m-fetch');
+}
+function paintFetchQuick(hours){
+  $$('#fetchQuick .frchip').forEach(b=>b.classList.toggle('on',Number(b.dataset.h)===Number(hours)));
+}
+function pickFetchRange(hours){
+  const p=n=>String(n).padStart(2,'0');
+  const d=new Date(Date.now()-Number(hours||24)*3600e3);
+  const dd=$('#frDate'),tt=$('#frTime');
+  if(dd)dd.value=d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());
+  if(tt)tt.value=p(d.getHours())+':'+p(d.getMinutes());
+  paintFetchQuick(hours);
+  const hint=$('#frHint');
+  if(hint)hint.textContent='Pull entries changed since '+dd.value+' '+tt.value+'.';
+}
+function pickFetchFull(){
+  $$('#fetchQuick .frchip').forEach(b=>b.classList.toggle('on',b.dataset.h==='0'));
+  const hint=$('#frHint');
+  if(hint)hint.textContent='Re-read every entry for this branch and ignore the last-fetch marker. Use this when new changes are missing.';
+}
+function fetchFromRange(){
+  const quick=$$('#fetchQuick .frchip.on')[0];
+  if(quick&&quick.dataset.h==='0'){
+    closeModal('m-fetch');
+    runFetch({full:true});
+    return;
+  }
+  const d=($('#frDate')||{}).value||'',t=($('#frTime')||{}).value||'00:00';
+  if(!d){toast('Pick a start date','err');return}
+  const dt=new Date(d+'T'+(t||'00:00')+':00');
+  if(isNaN(dt)){toast('That date and time is not valid','err');return}
+  if(dt.getTime()>Date.now()+60000){toast('The start time is in the future','err');return}
+  closeModal('m-fetch');
+  runFetch({since:dt.toISOString()});
 }
 
 /* ---------- PDF ---------- */
@@ -5986,7 +6086,7 @@ function renderSettings(){
     '</div>'+
     '<div class="setcard"><h4>Account</h4><div class="setrow"><span>Signed in as</span><b>'+esc(who)+'</b></div>'+(mail?'<div class="setrow"><span>Email</span><b style="direction:ltr">'+esc(mail)+'</b></div>':'')+'<div class="setrow"><span>Switch branch</span><button class="btn btn-g sm" onclick="openSwitchSheet()">Switch</button></div><div class="setrow"><span>Sign out of this branch</span><button class="btn btn-dg sm" onclick="doLogout()">Sign out</button></div></div>'+
     '<div class="setcard"><h4>Appearance</h4><div class="setrow"><span>Theme</span><button class="btn btn-g sm" onclick="toggleTheme()">'+(isDark()?'Light mode':'Dark mode')+'</button></div></div>'+
-    '<div class="setcard"><h4>Data</h4><div class="setrow"><span>Pull latest from Firestore</span><button class="btn btn-p sm" onclick="runFetch()">Fetch now</button></div><div class="setrow"><span>Download JSON backup</span><button class="btn btn-g sm" onclick="openBackup()">Backup</button></div></div>'+
+    '<div class="setcard"><h4>Data</h4><div class="setrow"><span>Pull latest from Firestore</span><span style="display:flex;gap:6px"><button class="btn btn-g sm" onclick="openFetchRange()">Range…</button><button class="btn btn-p sm" onclick="runFetch()">Fetch now</button></span></div><div class="setrow"><span>Download JSON backup</span><button class="btn btn-g sm" onclick="openBackup()">Backup</button></div></div>'+
     '<div class="setcard"><h4>Access</h4><div class="setrow"><span>Add a branch from another access key</span><button class="btn btn-g sm" onclick="openSwitchSheet(\'key\')">Add key</button></div><div class="setrow"><span>Reset this device</span><button class="btn btn-dg sm" onclick="changeAccessKey()">Reset</button></div></div>'+
     '<div class="setcard"><h4>About</h4><div class="setrow"><span>Build</span><b style="direction:ltr">'+esc(/^__/.test(BUILD_ID)?'dev':BUILD_ID)+'</b></div><div class="setrow"><span>PDF libraries</span><b>'+esc(pdfLibsReady()?'Ready':'Loading…')+'</b></div></div>'+
     '<p class="setnote">Approvals are live: accept or decline cross-branch requests from the Approvals tab.</p>';
@@ -8317,6 +8417,34 @@ window.openPartyPicker=openPartyPicker;window.renderPartyList=renderPartyList;wi
 window.openCounterpartPicker=openCounterpartPicker;window.renderCounterpartList=renderCounterpartList;window.pickCounterpart=pickCounterpart;window.clearCounterpart=clearCounterpart;window.cpartyRefresh=cpartyRefresh;
 window.openEntryActions=openEntryActions;window.editFromActions=editFromActions;window.deleteFromActions=deleteFromActions;
 window.toggleEditor=toggleEditor;window.openSyncSheet=openSyncSheet;window.syncNow=syncNow;window.renderSyncList=renderSyncList;
+window.openFetchRange=openFetchRange;window.pickFetchRange=pickFetchRange;window.pickFetchFull=pickFetchFull;window.fetchFromRange=fetchFromRange;
+
+/* ---------- long-press Fetch: pick a date range ---------- */
+(function(){
+  const btn=$('#fetchBtn');if(!btn)return;
+  let timer=null,longFired=false,sx=0,sy=0;
+  const clear=()=>{if(timer){clearTimeout(timer);timer=null}};
+  btn.addEventListener('pointerdown',e=>{
+    if(btn.disabled)return;
+    longFired=false;sx=e.clientX||0;sy=e.clientY||0;clear();
+    timer=setTimeout(()=>{
+      timer=null;longFired=true;
+      try{if(navigator.vibrate)navigator.vibrate(15)}catch(err){}
+      openFetchRange();
+    },520);
+  });
+  btn.addEventListener('pointermove',e=>{
+    if(!timer)return;
+    if(Math.abs((e.clientX||0)-sx)>12||Math.abs((e.clientY||0)-sy)>12)clear();
+  });
+  ['pointerup','pointercancel','pointerleave'].forEach(ev=>btn.addEventListener(ev,clear));
+  btn.addEventListener('contextmenu',e=>e.preventDefault());
+  btn.addEventListener('click',e=>{
+    if(longFired){e.preventDefault();e.stopPropagation();longFired=false;return}
+    if(_fetching)return;
+    runFetch();
+  });
+})();
 window.setSumMode=setSumMode;window.setSumRange=setSumRange;window.setSumCustom=setSumCustom;window.setSumCur=setSumCur;window.setSumType=setSumType;window.setSumTerms=setSumTerms;window.downloadSummaryPdf=downloadSummaryPdf;
 window.go('dashboard');
 
