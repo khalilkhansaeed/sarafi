@@ -1152,6 +1152,9 @@ html{scroll-behavior:auto!important}
 #m-tx .ovl{display:none}
 #m-tx .sheet{width:100%;max-width:none;height:100vh;height:100dvh;max-height:none;border:0;border-radius:0;padding:0;box-shadow:none;background:var(--bg);display:flex;flex-direction:column;overflow:hidden}
 #m-tx .mhead{flex:none;margin:0;padding:calc(10px + env(safe-area-inset-top)) 16px 10px;background:var(--card);border-bottom:1px solid var(--brd);position:relative;z-index:2;display:flex;align-items:center;gap:8px}
+/* Account/customer pickers are opened from inside the full-page entry section,
+   so they must stack above it (the entry sits at z-index 70). */
+#m-party,#m-cparty{z-index:85}
 #m-tx .mhead h3{flex:1;text-align:left;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #m-tx .mhead .x:hover{color:var(--acc);border-color:var(--accSoftBrd)}
 #m-tx .mbody{flex:1;min-height:0;width:100%;max-width:820px;margin:0 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:14px 16px 18px}
