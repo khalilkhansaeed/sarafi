@@ -54,6 +54,8 @@ a{color:var(--acc3);text-decoration:none}
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:26px}
 .brand{display:flex;align-items:center;gap:13px;min-width:0}
 .logo{width:48px;height:48px;border-radius:15px;background:var(--grd);display:grid;place-items:center;font-family:var(--head);font-weight:800;font-size:24px;color:#fff;box-shadow:0 8px 20px rgba(79,70,229,.3),inset 0 1px 0 rgba(255,255,255,.35);flex:none}
+.logo img,.llogo img{width:100%;height:100%;object-fit:contain;border-radius:inherit;background:#fff}
+#branchPhones{display:none;direction:ltr;font-weight:600}
 .brand h1{font-family:var(--head);font-size:19px;font-weight:700;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .brand p{font-size:11.5px;color:var(--mut);letter-spacing:.6px;text-transform:uppercase}
 .brand.hide{display:none}
@@ -1680,7 +1682,7 @@ html{scroll-behavior:auto!important}
   <div class="lovl"></div>
   <div class="lcard">
     <div class="llogo" id="branchLogo">S</div>
-    <div class="lhead"><h2 id="branchTitle">Choose an account</h2><p id="branchSub">Sign in as a branch or as the super admin.</p></div>
+    <div class="lhead"><h2 id="branchTitle">Choose an account</h2><p id="branchSub">Sign in as a branch or as the super admin.</p><p id="branchPhones"></p></div>
     <div class="lerr" id="branchErr"></div>
     <div id="branchStepList">
       <button class="lswitch" type="button" id="probeBack" style="display:none;margin:0 0 10px;text-align:left;width:auto" onclick="returnFromProbe()">← Back</button>
@@ -1778,6 +1780,41 @@ function bizSub(){
   const s=c&&String(c.subtitle||'').trim();
   return s||'';
 }
+// Only real image data URLs may be rendered/embedded.
+function profileLogoValid(s){
+  return /^data:image\/(png|jpe?g);base64,[A-Za-z0-9+/=\s]+$/i.test(String(s||'')) ? String(s) : '';
+}
+function bizPhones(){
+  const p=(SETTINGS&&SETTINGS.profile)||{};
+  return [p.phone1,p.phone2].map(s=>String(s||'').trim()).filter(Boolean);
+}
+function applyProfileBranding(){
+  try{
+    const p=(SETTINGS&&SETTINGS.profile)||{};
+    const logo=profileLogoValid(p.logoData||'');
+    const phones=bizPhones();
+    const s=getSession();
+    const top=$('#brandLogo');
+    if(top){
+      if(logo){
+        top.innerHTML='<img alt="" src="'+logo+'" style="padding:3px;box-sizing:border-box">';
+        top.style.background='#fff';
+      }else{
+        top.innerHTML='';
+        top.textContent=s&&s.mode==='super'?'👑':(String((s&&s.branchName)||'S').trim().charAt(0)||'S');
+        top.style.background='';
+      }
+    }
+    const bl=$('#branchLogo');
+    if(bl){
+      if(logo){ bl.innerHTML='<img alt="" src="'+logo+'" style="padding:3px;box-sizing:border-box">'; bl.style.background='#fff'; }
+      else{ bl.innerHTML=''; bl.textContent=(String(bizName()).trim().charAt(0)||'S').toUpperCase(); bl.style.background=''; }
+    }
+    const bp=$('#branchPhones');
+    if(bp){ bp.textContent=phones.join('  ·  '); bp.style.display=phones.length?'block':'none'; }
+    const bn=$('#brandName'); if(bn) bn.textContent=bizName();
+  }catch(e){}
+}
 function applyBranding(c){
   if(!c)return;
   const name=String(c.name||'').trim(),sub=String(c.subtitle||'').trim();
@@ -1792,6 +1829,7 @@ function applyBranding(c){
     const bs=$('#brandSub');if(bs)bs.textContent=sub;
     const ls=$('#branchSub');if(ls)ls.textContent=sub;
   }
+  applyProfileBranding();
 }
 
 /* ---------- session / branch access gate ---------- */
@@ -2203,6 +2241,7 @@ function updateSessionBadge(){
     lg.textContent=s.mode==='super'?'👑':(String(s.branchName||'S').trim().charAt(0)||'S');
     lg.title='Switch account — '+(s.branchName||'Super Admin');
   }
+  applyProfileBranding();
 }
 async function startWithSession(){
   applySessionScope();
@@ -2361,19 +2400,35 @@ const AUTOSYNC_KEY='sarafi_autosync';
 const LASTMETA_KEY='sarafi_lastsync_meta';
 const SETTINGS_KEY='sarafi_settings_main';
 let EDITOR=false,AUTOSYNC=false,SYNCQ=[],_syncing=false,LASTMETA={at:'',err:''};
-let SETTINGS={currencies:[],names:{},aedUseOffice:(function(){try{return localStorage.getItem('sarafi_aed_office')!=='0'}catch(e){return true}})()};
+let SETTINGS={currencies:[],names:{},aedUseOffice:(function(){try{return localStorage.getItem('sarafi_aed_office')!=='0'}catch(e){return true}})(),profile:{phone1:'',phone2:'',logoData:'',logoUpdatedAt:''}};
+let _profLogoDraft=undefined;
 function saveMainSettingsLocal(){
   try{
+    const payload={aedUseOffice:SETTINGS.aedUseOffice!==false,profile:{
+      phone1:String((SETTINGS.profile&&SETTINGS.profile.phone1)||''),
+      phone2:String((SETTINGS.profile&&SETTINGS.profile.phone2)||''),
+      logoData:profileLogoValid((SETTINGS.profile&&SETTINGS.profile.logoData)||''),
+      logoUpdatedAt:String((SETTINGS.profile&&SETTINGS.profile.logoUpdatedAt)||'')
+    }};
     if(SETTINGS.currencies.length){
-      const currencies=SETTINGS.currencies.map(c=>({code:c,name:SETTINGS.names[c]||''}));
-      localStorage.setItem(settingsKey(),JSON.stringify({currencies:currencies,aedUseOffice:SETTINGS.aedUseOffice!==false}));
+      payload.currencies=SETTINGS.currencies.map(c=>({code:c,name:SETTINGS.names[c]||''}));
     }
-    localStorage.setItem('sarafi_aed_office',SETTINGS.aedUseOffice!==false?'1':'0');
+    localStorage.setItem(settingsKey(),JSON.stringify(payload));
   }catch(e){}
+  try{ localStorage.setItem('sarafi_aed_office',SETTINGS.aedUseOffice!==false?'1':'0'); }catch(e){}
 }
 function applyMainSettings(s,persist){
   if(!s)return;
   if(typeof s.aedUseOffice==='boolean')SETTINGS.aedUseOffice=s.aedUseOffice;
+  if(s.profile&&typeof s.profile==='object'){
+    const p=s.profile;
+    SETTINGS.profile={
+      phone1:typeof p.phone1==='string'?p.phone1:'',
+      phone2:typeof p.phone2==='string'?p.phone2:'',
+      logoData:profileLogoValid(typeof p.logoData==='string'?p.logoData:''),
+      logoUpdatedAt:typeof p.logoUpdatedAt==='string'?p.logoUpdatedAt:''
+    };
+  }
   const list=Array.isArray(s.currencies)?s.currencies:[];
   const codes=[],names={};
   list.forEach(c=>{
@@ -2385,6 +2440,8 @@ function applyMainSettings(s,persist){
   });
   if(codes.length){SETTINGS.currencies=codes;SETTINGS.names=names}
   if(persist!==false)saveMainSettingsLocal();
+  applyProfileBranding();
+  try{ if(persist!==false&&$('#view-settings')&&$('#view-settings').classList.contains('active'))renderSettings(); }catch(e){}
 }
 function loadMainSettings(){
   try{
@@ -4162,7 +4219,18 @@ async function pdfMakeDoc(){
   const fontAr=await doc.embedFont(pashtoFontBytes(),{subset:true});
   const fontL=await doc.embedFont(StandardFonts.Helvetica);
   const boldL=await doc.embedFont(StandardFonts.HelveticaBold);
-  return {doc,fontAr,fontL,boldL,page:null};
+  const ctx={doc,fontAr,fontL,boldL,page:null,logo:null};
+  try{ ctx.logo=await pdfProfileLogo(doc); }catch(e){ ctx.logo=null; }
+  return ctx;
+}
+// Decode the cached PNG data URL straight into the PDF — works offline.
+async function pdfProfileLogo(doc){
+  const data=profileLogoValid((SETTINGS&&SETTINGS.profile&&SETTINGS.profile.logoData)||'');
+  if(!data)return null;
+  const m=/^data:image\/(png|jpe?g);base64,([\s\S]+)$/i.exec(data);
+  if(!m)return null;
+  const bytes=b64ToBytes(String(m[2]).replace(/\s+/g,''));
+  return /jpe?g/i.test(m[1])?doc.embedJpg(bytes):doc.embedPng(bytes);
 }
 const C={
   bar:[22,26,45],barSub:[176,180,210],accent:[99,102,241],brand:[79,70,229],brandSoft:[238,242,255],
@@ -4194,7 +4262,19 @@ function pdfHeaderBar(ctx,title,subtitle){
   p.drawRectangle({x:0,y:PH-HBAR-3,width:PW,height:3,color:pc(C.accent)});
   const cy=PH-HBAR/2,ly=cy-19;
   const bizTxt=bizName();
-  pdfText(p,bizTxt,M+12,cy-5,{size:10,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.barSub),align:'left'});
+  const phones=bizPhones();
+  let leftX=M+12;
+  if(ctx.logo){
+    try{
+      const box=38;
+      const sc=Math.min(box/ctx.logo.width,box/ctx.logo.height);
+      const lw=Math.max(1,ctx.logo.width*sc),lh=Math.max(1,ctx.logo.height*sc);
+      p.drawImage(ctx.logo,{x:M,y:cy-lh/2,width:lw,height:lh});
+      leftX=M+lw+10;
+    }catch(e){}
+  }
+  pdfText(p,bizTxt,leftX,phones.length?cy+1:cy-5,{size:10,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.barSub),align:'left'});
+  if(phones.length)pdfText(p,phones.join('   ·   '),leftX,cy-15,{size:8.5,base:'ltr',fontAr:ctx.fontAr,fontL:ctx.fontL,color:pc(C.barSub),align:'left'});
   if(title)pdfText(p,title,PW-M,cy+16,{size:15,bold:true,base:'rtl',fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.white),align:'right'});
   if(subtitle){const subs=Array.isArray(subtitle)?subtitle:[subtitle];subs.forEach((s,i)=>pdfText(p,s,PW-M,cy-8-i*17,{size:10,bold:true,base:'rtl',fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc([233,236,255]),align:'right'}))}
 }
@@ -6116,6 +6196,9 @@ function renderSettings(){
   const s=getSession();
   const who=s?(s.mode==='super'?'Super Admin':(s.branchName||'Branch')):'—';
   const mail=s&&s.email?s.email:'';
+  const prof=(SETTINGS&&SETTINGS.profile)||{};
+  const superMode=isSuperSession();
+  const curLogo=_profLogoDraft!==undefined?_profLogoDraft:profileLogoValid(prof.logoData||'');
   el.innerHTML=
     '<div class="setcard"><h4>Mode</h4>'+
       '<div class="setrow"><span>App mode</span><b id="edModeLbl">'+(EDITOR?'Editor':'View only')+'</b></div>'+
@@ -6130,12 +6213,94 @@ function renderSettings(){
       '<div class="setrow"><span>See what will be synced</span><button class="btn btn-g sm" onclick="openSyncSheet()">View queue</button></div>'+
     '</div>'+
     '<div class="setcard"><h4>Account</h4><div class="setrow"><span>Signed in as</span><b>'+esc(who)+'</b></div>'+(mail?'<div class="setrow"><span>Email</span><b style="direction:ltr">'+esc(mail)+'</b></div>':'')+'<div class="setrow"><span>Switch branch</span><button class="btn btn-g sm" onclick="openSwitchSheet()">Switch</button></div><div class="setrow"><span>Sign out of this branch</span><button class="btn btn-dg sm" onclick="doLogout()">Sign out</button></div></div>'+
+    '<div class="setcard"><h4>Business profile</h4>'+
+      '<div class="setrow"><span>Business name</span><b>'+esc(bizName())+'</b></div>'+
+      '<p class="setnote" style="text-align:left;padding:2px 0 6px">The name comes from the access key and cannot be changed here.</p>'+
+      '<div class="field"><label>Phone 1</label><input id="profPhone1" type="tel" dir="ltr" maxlength="24" placeholder="+93 70 000 0000" value="'+esc(prof.phone1||'')+'" '+(superMode?'':'disabled')+'></div>'+
+      '<div class="field"><label>Phone 2 (optional)</label><input id="profPhone2" type="tel" dir="ltr" maxlength="24" placeholder="+93 78 000 0000" value="'+esc(prof.phone2||'')+'" '+(superMode?'':'disabled')+'></div>'+
+      '<div class="setrow"><span>Logo</span><span style="display:flex;align-items:center;gap:7px">'+
+        '<span id="profPrev" style="width:46px;height:46px;border-radius:11px;border:1px dashed var(--brd);display:grid;place-items:center;overflow:hidden;background:var(--inset)">'+(curLogo?'<img alt="" src="'+curLogo+'" style="width:100%;height:100%;object-fit:contain;background:#fff">':'<span style="font-size:18px;opacity:.5">🏷️</span>')+'</span>'+
+        (superMode?'<input type="file" id="profLogoInput" accept="image/png,image/jpeg" style="display:none" onchange="profileLogoPick(event)"><button class="btn btn-g sm" onclick="document.getElementById(\'profLogoInput\').click()">Choose</button><button class="btn btn-dg sm" id="profLogoRemove" onclick="profileLogoRemove()" style="'+(curLogo?'':'display:none')+'">Remove</button>':'')+
+      '</span></div>'+
+      (superMode?'<div class="setrow"><span>Save phones and logo</span><button class="btn btn-p sm" onclick="saveProfile()">Save profile</button></div>':'<p class="setnote" style="text-align:left;padding:6px 0 0">Only the super admin can change the profile.</p>')+
+    '</div>'+
     '<div class="setcard"><h4>Appearance</h4><div class="setrow"><span>Theme</span><button class="btn btn-g sm" onclick="toggleTheme()">'+(isDark()?'Light mode':'Dark mode')+'</button></div></div>'+
     '<div class="setcard"><h4>Data</h4><div class="setrow"><span>Pull latest from Firestore</span><span style="display:flex;gap:6px"><button class="btn btn-g sm" onclick="openFetchRange()">Range…</button><button class="btn btn-p sm" onclick="runFetch()">Fetch now</button></span></div><div class="setrow"><span>Download JSON backup</span><button class="btn btn-g sm" onclick="openBackup()">Backup</button></div></div>'+
     '<div class="setcard"><h4>Access</h4><div class="setrow"><span>Add a branch from another access key</span><button class="btn btn-g sm" onclick="openSwitchSheet(\'key\')">Add key</button></div><div class="setrow"><span>Reset this device</span><button class="btn btn-dg sm" onclick="changeAccessKey()">Reset</button></div></div>'+
     '<div class="setcard"><h4>About</h4><div class="setrow"><span>Build</span><b style="direction:ltr">'+esc(/^__/.test(BUILD_ID)?'dev':BUILD_ID)+'</b></div><div class="setrow"><span>PDF libraries</span><b>'+esc(pdfLibsReady()?'Ready':'Loading…')+'</b></div></div>'+
     '<p class="setnote">Approvals are live: accept or decline cross-branch requests from the Approvals tab.</p>';
   applyEditorUI();
+}
+function profilePreview(){
+  const prof=(SETTINGS&&SETTINGS.profile)||{};
+  const cur=_profLogoDraft!==undefined?_profLogoDraft:profileLogoValid(prof.logoData||'');
+  const prev=$('#profPrev');
+  if(prev) prev.innerHTML=cur?'<img alt="" src="'+cur+'" style="width:100%;height:100%;object-fit:contain;background:#fff">':'<span style="font-size:18px;opacity:.5">🏷️</span>';
+  const rm=$('#profLogoRemove'); if(rm) rm.style.display=cur?'':'none';
+}
+function profileImageToPng(file){
+  return new Promise((resolve,reject)=>{
+    const url=URL.createObjectURL(file);
+    const img=new Image();
+    const cleanup=()=>{try{URL.revokeObjectURL(url)}catch(e){}};
+    img.onload=()=>{
+      try{
+        const encode=(max)=>{
+          let w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;
+          const sc=Math.min(1,max/Math.max(w,h));
+          w=Math.max(1,Math.round(w*sc));h=Math.max(1,Math.round(h*sc));
+          const c=document.createElement('canvas');c.width=w;c.height=h;
+          const g=c.getContext('2d');
+          g.fillStyle='#ffffff';g.fillRect(0,0,w,h);
+          g.drawImage(img,0,0,w,h);
+          return c.toDataURL('image/png');
+        };
+        let out=encode(512);
+        if(out.length>520000)out=encode(384);
+        if(out.length>520000)out=encode(256);
+        cleanup();
+        if(out.length>520000){reject(new Error('LOGO_TOO_BIG'));return}
+        resolve(out);
+      }catch(e){cleanup();reject(e)}
+    };
+    img.onerror=()=>{cleanup();reject(new Error('IMAGE_LOAD'))};
+    img.src=url;
+  });
+}
+async function profileLogoPick(ev){
+  const inp=ev&&ev.target;const f=inp&&inp.files&&inp.files[0];
+  if(inp)inp.value='';
+  if(!f)return;
+  const okType=/^image\/(png|jpe?g)$/i.test(String(f.type||''))||/\.(png|jpe?g)$/i.test(String(f.name||''));
+  if(!okType){toast('Choose a PNG or JPG logo','err');return}
+  if(f.size>10*1024*1024){toast('Logo is too large (max 10 MB)','err');return}
+  try{
+    _profLogoDraft=await profileImageToPng(f);
+    profilePreview();
+    toast('Logo ready — press Save profile','ok');
+  }catch(e){
+    console.warn('logo convert failed',e);
+    toast(e&&e.message==='LOGO_TOO_BIG'?'Logo is too detailed — choose a simpler image':'Could not convert that image','err');
+  }
+}
+function profileLogoRemove(){_profLogoDraft='';profilePreview();}
+async function saveProfile(){
+  if(!isSuperSession()){toast('Only the super admin can change the profile','err');return}
+  const p1=$('#profPhone1')?String($('#profPhone1').value||'').trim():'';
+  const p2=$('#profPhone2')?String($('#profPhone2').value||'').trim():'';
+  const prof=(SETTINGS&&SETTINGS.profile)||{};
+  const logo=_profLogoDraft!==undefined?_profLogoDraft:profileLogoValid(prof.logoData||'');
+  SETTINGS.profile={
+    phone1:p1,phone2:p2,logoData:profileLogoValid(logo),
+    logoUpdatedAt:(profileLogoValid(logo)!==profileLogoValid(prof.logoData||'')?new Date().toISOString():String(prof.logoUpdatedAt||''))
+  };
+  _profLogoDraft=undefined;
+  saveMainSettingsLocal();
+  applyProfileBranding();
+  renderSettings();
+  try{ await queueAny([{type:'update',col:'settings',id:'main',data:{profile:SETTINGS.profile}}]); }
+  catch(e){ console.warn('profile sync queue failed',e); }
+  toast('Profile saved','ok');
 }
 function openMore(){openModal('m-more')}
 function moreGo(tab){closeModal('m-more');setTimeout(()=>{try{go(tab)}catch(e){}},160)}
@@ -6401,7 +6566,8 @@ async function loadAccountIntoApp(acc){
   _entry=null;_actTxnId=null;_pendAction=null;_pendBusy=false;
   curAccId=null;ledCurr='';branchSel='All';branchName='';
   _IX=null;_sCK=null;_sC=null;
-  DATA={accounts:[],txns:[],ob:{}};PENDING=[];SYNCQ=[];SETTINGS={currencies:[],names:{}};
+  DATA={accounts:[],txns:[],ob:{}};PENDING=[];SYNCQ=[];SETTINGS={currencies:[],names:{},profile:{phone1:'',phone2:'',logoData:'',logoUpdatedAt:''}};
+  _profLogoDraft=undefined;
   DB_NAME=accountDbName(acc);
   if(_idb){try{_idb.close()}catch(e){};_idb=null}
   await initIDB();
