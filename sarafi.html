@@ -3002,19 +3002,54 @@ function typeCountsLabel(){
 function branchAccounts(b){
   return DATA.accounts.filter(a=>String(a.branch||'')===b.name&&a.deleted!==true&&a.id!==b.id);
 }
+/* Branch cards must read the same for a super admin who has picked a branch as
+   they do for that branch's own login: the net position between the two
+   branches, taken from the entries the branch itself receives (its own tagged
+   entries plus its tagged opening balances). The network-wide totals stay on
+   the "All branches" view, where they belong. */
+let _brScope={ix:null,key:'',bal:{},cnt:{}};
+function branchScopedCards(){
+  const ix=IX(),key=String(branchName||'');
+  if(_brScope.ix===ix&&_brScope.key===key)return _brScope;
+  const bal={},cnt={};
+  if(key){
+    const tx=DATA.txns;
+    for(let i=0;i<tx.length;i++){
+      const t=tx[i];
+      if(!t||t.deleted===true||String(t.branch||'')!==key)continue;
+      const id=String(t.accountId||'');if(!id)continue;
+      cnt[id]=(cnt[id]||0)+1;
+      const c=t.currency||'PKR',amt=Number(t.amount)||0;
+      const m=bal[id]||(bal[id]={});
+      m[c]=(m[c]||0)+(isCr(t)?amt:-amt);
+    }
+    const accs=DATA.accounts;
+    for(let i=0;i<accs.length;i++){
+      const a=accs[i];
+      if(!a||a.deleted===true||String(a.branch||'')!==key)continue;
+      const om=DATA.ob[a.id];if(!om)continue;
+      const m=bal[a.id]||(bal[a.id]={});
+      for(const c in om){if(c==='branch')continue;const v=Number(om[c])||0;if(v)m[c]=(m[c]||0)+v}
+    }
+  }
+  _brScope={ix,key,bal,cnt};
+  return _brScope;
+}
 function renderBranchCards(){
   const el=$('#bizGrid');if(!el)return;
   const _ix=IX(),c0=primCurr(),br=isBranchSession();
+  // A picked branch (branch login, or a super admin viewing that branch) scopes
+  // the cards; only the "All branches" view aggregates the whole network.
+  const scoped=!!branchName,act=branchScopedCards();
   const bs=branches().filter(b=>!branchName||branchActivitySet().has(b.id));
   if(!bs.length){el.innerHTML='<p style="color:var(--mut);font-size:13px">No branch accounts yet.</p>';return}
   el.innerHTML=bs.map(b=>{
     const list=branchAccounts(b);
     const tc=(_ix.branchC[b.name]||{})[c0]||0,td=(_ix.branchD[b.name]||{})[c0]||0,ob=(_ix.branchOb[b.name]||{})[c0]||0;
-    const direct=Number((accBals(b.id)||{})[c0]||0);
-    const bal=br?direct:(tc-td+ob);
-    const entries=br?DATA.txns.filter(t=>t&&t.accountId===b.id).length:0;
-    const active=br?String(b.name||'')===branchName:branchSel===b.id;
-    const sub=br
+    const bal=scoped?Number((act.bal[b.id]||{})[c0]||0):(tc-td+ob);
+    const entries=scoped?(act.cnt[b.id]||0):0;
+    const active=scoped?String(b.name||'')===branchName:branchSel===b.id;
+    const sub=scoped
       ?(entries+' '+(entries===1?'entry':'entries')+' with this branch')
       :(list.length+' accounts · '+c0+' '+fmtN(tc)+' credit · '+fmtN(td)+' debit');
     const click=br?('openLedger(\''+b.id+'\')'):('setBranch(\''+b.id+'\');go(\'accounts\')');
