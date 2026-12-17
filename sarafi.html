@@ -4227,11 +4227,32 @@ function pdfRuns(s){
   if(!runs.length)runs.push({ar:false,t:''});
   return runs;
 }
+function pdfAdjustRuns(runs,base){
+  if(base!=='rtl'||runs.length<2)return runs;
+  const out=runs.map(r=>({ar:r.ar,t:r.t}));
+  // In RTL the first run sits on the right. A boundary space must live on the
+  // right edge of the run to its left: appended for LTR runs, prepended for RTL.
+  let m=/^( +)/.exec(out[0].t),lead=m?m[1]:'';
+  if(m)out[0].t=out[0].t.slice(lead.length);
+  m=/( +)$/.exec(out[out.length-1].t);let trail=m?m[1]:'';
+  if(m)out[out.length-1].t=out[out.length-1].t.slice(0,-trail.length);
+  for(let i=0;i<out.length-1;i++){
+    m=/( +)$/.exec(out[i].t);
+    if(m){
+      out[i].t=out[i].t.slice(0,-m[1].length);
+      out[i+1].t=out[i+1].ar?(m[1]+out[i+1].t):(out[i+1].t+m[1]);
+    }
+  }
+  if(lead)out[0].t=out[0].ar?(lead+out[0].t):(out[0].t+lead);
+  if(trail)out[out.length-1].t=out[out.length-1].ar?(out[out.length-1].t+trail):(trail+out[out.length-1].t);
+  return out;
+}
 function pdfText(page,str,x,y,o){
   o=o||{};
   const size=o.size||9,fAr=o.fontAr,fL=o.fontL,color=o.color||pc(PDF_INK);
-  const runs=pdfRuns(str);
+  let runs=pdfRuns(str);
   const base=o.base||(runs.some(r=>r.ar)?'rtl':'ltr');
+  if(base==='rtl')runs=pdfAdjustRuns(runs,'rtl');
   const widths=runs.map(r=>(r.ar?fAr:fL).widthOfTextAtSize(r.t,size));
   const total=widths.reduce((a,b)=>a+b,0);
   let start=o.align==='right'?x-total:(o.align==='center'?x-total/2:x);
@@ -4273,10 +4294,85 @@ const C={
   ok:[5,150,105],okBg:[236,253,245],bad:[220,38,38],badBg:[254,242,242],card:[246,247,250]
 };
 const HBAR=90;
-function pdfCols(){const M=14,PW=PDF_A4[0],wDate=76,wType=64,wAmt=112,wBal=112;
-  const wDetail=PW-M*2-wDate-wType-wAmt-wBal;
-  const R=PW-M,rDate=R,rType=rDate-wDate,rDetail=rType-wType,rAmount=rDetail-wDetail,rBalance=rAmount-wAmt;
-  return{M,PW,wDate,wType,wAmt,wBal,wDetail,rDate,rType,rDetail,rAmount,rBalance}
+/* ---------- Ledger PDF: statement layout ----------
+   Each entry is a roomy card: date, type, amount and running balance sit on the
+   first line; the detail gets the full card width below it and wraps onto as
+   many lines as it needs, so long text can never run into the amount column. */
+const LPDF={
+  M:28,padR:16,padL:14,topPad:7,topLineH:14,detailGap:3,detailSize:11,detailLineH:14.5,
+  bottomPad:7,rowGap:6,headH:30,summaryH:54,summaryGap:10,pageBottom:48,
+  accent3:[2,132,199],soft:[249,250,252],border:[223,228,237]
+};
+function lpdfCols(){
+  const M=LPDF.M,PW=PDF_A4[0],R=PW-M,W=PW-M*2;
+  const rDate=R-LPDF.padR;
+  const rType=rDate-92;
+  const rBal=M+146;
+  const rAmt=M+296;
+  return {M,PW,R,W,rDate,rType,rBal,rAmt};
+}
+function pdfRunsWidth(ctx,str,size,fontL){
+  const fL=fontL||ctx.fontL;
+  let runs=pdfRuns(str);
+  if(runs.some(r=>r.ar))runs=pdfAdjustRuns(runs,'rtl');
+  return runs.reduce((a,r)=>a+(r.ar?ctx.fontAr:fL).widthOfTextAtSize(r.t,size),0);
+}
+function pdfFitSize(ctx,str,size,maxW,fontL,minSize){
+  const fL=fontL||ctx.fontL;
+  let s=size;
+  while(s>(minSize||9)&&pdfRunsWidth(ctx,str,s,fL)>maxW)s-=0.5;
+  return s;
+}
+function pdfFitLatin(font,str,size,maxW,minSize){
+  let s=size;
+  while(s>(minSize||9)&&font.widthOfTextAtSize(str,s)>maxW)s-=0.5;
+  return s;
+}
+// Draw a line made of separate RTL segments (right → left) with fixed gaps.
+// Keeping the pieces apart avoids bidi punctuation/spacing glitches between
+// Pashto labels and Latin names, dates or numbers.
+function pdfSegsWidth(ctx,segs,scale){
+  const k=scale==null?1:scale;
+  return segs.reduce((a,s,i)=>a+pdfRunsWidth(ctx,s.t,s.size*k,s.bold?(s.boldL||ctx.boldL):(s.fontL||ctx.fontL))+(i<segs.length-1?(s.gapAfter||0)*k:0),0);
+}
+function pdfDrawSegsRight(ctx,segs,xRight,y,scale){
+  const k=scale==null?1:scale;
+  let x=xRight;
+  segs.forEach(s=>{
+    const size=s.size*k,fL=s.bold?(s.boldL||ctx.boldL):(s.fontL||ctx.fontL);
+    const w=pdfRunsWidth(ctx,s.t,size,fL);
+    pdfText(ctx.page,s.t,x,y,{size,bold:s.bold,fontAr:ctx.fontAr,fontL:fL,color:pc(s.color||C.mut),align:'right'});
+    x-=w+(s.gapAfter||0)*k;
+  });
+  return xRight-x;
+}
+function pdfWrapText(ctx,str,size,maxW){
+  const text=String(str==null?'':str).replace(/\s+/g,' ').trim();
+  if(!text)return [''];
+  const fits=s=>pdfRunsWidth(ctx,s,size,ctx.fontL)<=maxW;
+  const lines=[];let cur='';
+  for(const w of text.split(' ')){
+    if(!w)continue;
+    if(cur&&fits(cur+' '+w)){cur+=' '+w;continue}
+    if(cur){lines.push(cur);cur=''}
+    if(fits(w)){cur=w;continue}
+    // A single token wider than the card (very long number/word) is split by
+    // character instead of overflowing into another field.
+    let chunk='';
+    for(const ch of Array.from(w)){
+      if(chunk&&!fits(chunk+ch)){lines.push(chunk);chunk=ch}
+      else chunk+=ch;
+    }
+    cur=chunk;
+  }
+  if(cur||!lines.length)lines.push(cur);
+  return lines;
+}
+function lpdfRowLayout(ctx,t){
+  const cr=isCr(t),cols=lpdfCols();
+  const raw=pdfCleanDetail(t),det=raw||'-';
+  const lines=pdfWrapText(ctx,det,LPDF.detailSize,cols.W-LPDF.padR-LPDF.padL);
+  return {cr,det,empty:!raw,lines,h:31+lines.length*LPDF.detailLineH};
 }
 function pdfCleanDetail(t){
   let det=String(t.detail||'').split(/\s+/).filter(w=>w&&w!=='جمع'&&w!=='بنام');
@@ -4328,31 +4424,117 @@ function pdfGrid(page,yTop,h,xs,color,opacity,thickness){
   const PH=PDF_A4[1];
   xs.forEach(x=>page.drawLine({start:{x,y:PH-yTop},end:{x,y:PH-(yTop+h)},thickness:thickness||0.7,color:pc(color||C.line),opacity:opacity==null?1:opacity}));
 }
-function pdfLedgerHead(ctx,yTop){
-  const p=ctx.page,PH=PDF_A4[1],{M,PW,rDate,rType,rDetail,rAmount,rBalance}=pdfCols(),y=yt=>PH-yt,h=28;
-  p.drawRectangle({x:M,y:PH-(yTop+h),width:PW-M*2,height:h,color:pc(C.brand)});
-  pdfGrid(p,yTop,h,[M,rBalance,rAmount,rDetail,rType,PW-M],C.white,0.3,0.8);
-  const b=y(yTop+19),o={size:10,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.white),align:'right'};
-  pdfText(p,PDF_LBL.date,rDate-8,b,o);
-  pdfText(p,PDF_LBL.type,rType-6,b,o);
-  pdfText(p,PDF_LBL.detail,rDetail-6,b,o);
-  pdfText(p,PDF_LBL.amount,rAmount-12,b,o);
-  pdfText(p,PDF_LBL.balance,rBalance-12,b,o);
+function lpdfTopBand(ctx){
+  const p=ctx.page,PW=PDF_A4[0],PH=PDF_A4[1];
+  p.drawRectangle({x:0,y:PH-5,width:PW,height:5,color:pc(C.brand)});
+  p.drawRectangle({x:PW-170,y:PH-5,width:170,height:5,color:pc(LPDF.accent3)});
+}
+function lpdfPageHeader(ctx,o){
+  const p=ctx.page,PW=PDF_A4[0],PH=PDF_A4[1],{M,R,W}=lpdfCols();
+  const biz=bizName(),phones=bizPhones(),phoneTxt=phones.join('   ·   ');
+  lpdfTopBand(ctx);
+  if(!o.compact){
+    let leftX=M;
+    if(ctx.logo){
+      try{
+        const box=34,sc=Math.min(box/ctx.logo.width,box/ctx.logo.height);
+        const lw=Math.max(1,ctx.logo.width*sc),lh=Math.max(1,ctx.logo.height*sc);
+        p.drawImage(ctx.logo,{x:M,y:PH-58+(box-lh)/2,width:lw,height:lh});
+        leftX=M+box+10;
+      }catch(e){}
+    }
+    const bizW=Math.max(pdfRunsWidth(ctx,biz,11.5,ctx.boldL),phoneTxt?ctx.fontL.widthOfTextAtSize(phoneTxt,9):0);
+    pdfText(p,biz,leftX,PH-41,{size:11.5,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.ink),align:'left'});
+    if(phoneTxt)pdfText(p,phoneTxt,leftX,PH-58,{size:9,base:'ltr',fontAr:ctx.fontAr,fontL:ctx.fontL,color:pc(C.mut),align:'left'});
+    const titleMaxW=Math.max(190,R-(leftX+bizW+24)),tw=pdfSegsWidth(ctx,o.titleSegs);
+    pdfDrawSegsRight(ctx,o.titleSegs,R,PH-43,Math.min(1,titleMaxW/Math.max(1,tw)));
+    const sw=pdfSegsWidth(ctx,o.subtitleSegs);
+    pdfDrawSegsRight(ctx,o.subtitleSegs,R,PH-63,Math.min(1,W/Math.max(1,sw)));
+    if(o.metaSegs&&o.metaSegs.length){
+      const mw=pdfSegsWidth(ctx,o.metaSegs);
+      pdfDrawSegsRight(ctx,o.metaSegs,R,PH-82,Math.min(1,W/Math.max(1,mw)));
+    }
+    p.drawLine({start:{x:M,y:PH-96},end:{x:R,y:PH-96},thickness:0.8,color:pc(C.line)});
+    return 100;
+  }
+  const bizSize=pdfFitSize(ctx,biz,10.5,220,ctx.boldL,9);
+  pdfText(p,biz,M,PH-28,{size:bizSize,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.ink),align:'left'});
+  if(phoneTxt)pdfText(p,phoneTxt,M,PH-44,{size:8.5,base:'ltr',fontAr:ctx.fontAr,fontL:ctx.fontL,color:pc(C.mut),align:'left'});
+  const titleMaxW=Math.max(200,R-(M+pdfRunsWidth(ctx,biz,bizSize,ctx.boldL)+24)),tw=pdfSegsWidth(ctx,o.titleSegs,0.74);
+  pdfDrawSegsRight(ctx,o.titleSegs,R,PH-28,Math.min(0.74,titleMaxW/Math.max(1,tw)));
+  const phoneW=phoneTxt?ctx.fontL.widthOfTextAtSize(phoneTxt,8.5):0,subMaxW=Math.max(200,R-(M+phoneW+24)),sw=pdfSegsWidth(ctx,o.subtitleSegs,0.9);
+  pdfDrawSegsRight(ctx,o.subtitleSegs,R,PH-45,Math.min(0.9,subMaxW/Math.max(1,sw)));
+  p.drawLine({start:{x:M,y:PH-58},end:{x:R,y:PH-58},thickness:0.8,color:pc(C.line)});
+  return 62;
+}
+function lpdfSummary(ctx,yTop,cards){
+  const p=ctx.page,PH=PDF_A4[1],{M,PW,W}=lpdfCols(),gap=LPDF.summaryGap,n=cards.length,w=(W-gap*(n-1))/n,h=LPDF.summaryH;
+  for(let i=0;i<n;i++){
+    const c=cards[i],right=PW-M-i*(w+gap),x=right-w;
+    p.drawSvgPath(pdfRoundPath(w,h,10),{x,y:PH-yTop,color:pc(c.bg),borderColor:pc(LPDF.border),borderWidth:0.7});
+    p.drawRectangle({x:right-4.5,y:PH-(yTop+h)+9,width:3.5,height:h-18,color:pc(c.color)});
+    pdfText(p,c.label,right-16,PH-(yTop+20),{size:10.5,bold:true,base:'rtl',fontAr:ctx.fontAr,fontL:ctx.fontL,color:pc(c.color),align:'right'});
+    const val=String(c.value),vs=pdfFitLatin(ctx.boldL,val,15,w-34,10);
+    pdfRight(p,val,right-16,PH-(yTop+41),ctx.boldL,pc(c.color),vs);
+  }
   return yTop+h;
 }
-function pdfLedgerRow(ctx,yTop,t,bal,stripe){
-  const {page,fontAr,fontL}=ctx,PH=PDF_A4[1],{M,PW,rDate,rType,rDetail,rAmount,rBalance}=pdfCols(),y=yt=>PH-yt,h=20;
-  if(stripe)page.drawRectangle({x:M,y:PH-(yTop+h),width:PW-M*2,height:h,color:pc(C.zebra)});
-  page.drawLine({start:{x:M,y:PH-(yTop+h)},end:{x:PW-M,y:PH-(yTop+h)},thickness:0.5,color:pc(C.line)});
-  pdfGrid(page,yTop,h,[M,rBalance,rAmount,rDetail,rType,PW-M],C.grid,1,0.7);
-  const b=y(yTop+14),cr=isCr(t);
-  pdfText(page,pdfDate(t.date),rDate-8,b,{size:8,base:'ltr',fontAr,fontL,color:pc(C.mut),align:'right'});
-  pdfText(page,cr?'جمع':'بنام',rType-6,b,{size:8,fontAr,fontL,color:pc(cr?C.ok:C.bad),align:'right'});
-  const det=pdfCleanDetail(t);
-  pdfText(page,det.length>64?det.slice(0,64)+'...':(det||'-'),rDetail-6,b,{size:8.5,fontAr,fontL,color:pc(C.ink),align:'right'});
-  pdfRight(page,(cr?'+':'-')+pdfMoney(Number(t.amount)||0),rAmount-12,b,fontL,pc(cr?C.ok:C.bad),8.5);
-  pdfRight(page,pdfMoney(bal||0),rBalance-12,b,fontL,pc(bal>0?C.ok:bal<0?C.bad:C.mut),8.5);
+function lpdfTableHead(ctx,yTop){
+  const p=ctx.page,PH=PDF_A4[1],{M,W,rDate,rType,rAmt,rBal}=lpdfCols(),h=LPDF.headH;
+  p.drawSvgPath(pdfRoundPath(W,h,8),{x:M,y:PH-yTop,color:pc(C.bar)});
+  const b=PH-(yTop+20),o={size:11,bold:true,base:'rtl',fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.white),align:'right'};
+  pdfText(p,PDF_LBL.date,rDate,b,o);
+  pdfText(p,PDF_LBL.type,rType,b,o);
+  pdfText(p,PDF_LBL.amount,rAmt,b,o);
+  pdfText(p,PDF_LBL.balance,rBal,b,o);
   return yTop+h;
+}
+function lpdfRow(ctx,yTop,t,bal,lay,stripe,showTop){
+  const {page,fontAr,fontL,boldL}=ctx,PH=PDF_A4[1],{M,R,W,rDate,rType,rBal,rAmt}=lpdfCols();
+  const h=lay.h,cr=lay.cr,hasTop=showTop!==false;
+  page.drawSvgPath(pdfRoundPath(W,h,8),{x:M,y:PH-yTop,color:pc(stripe?C.zebra:C.white),borderColor:pc(LPDF.border),borderWidth:0.7});
+  page.drawRectangle({x:R-4.5,y:PH-(yTop+h)+8,width:3,height:h-16,color:pc(cr?C.ok:C.bad)});
+  if(hasTop){
+    const bTop=PH-(yTop+18);
+    pdfText(page,pdfDate(t.date),rDate,bTop,{size:11,bold:true,base:'ltr',fontAr,fontL:boldL,color:pc(C.bar),align:'right'});
+    const bt=cr?'جمع':'بنام',bs=10.5,bW=pdfRunsWidth(ctx,bt,bs,boldL)+22,bH=20,bx=rType-bW,byTop=yTop+5;
+    page.drawSvgPath(pdfRoundPath(bW,bH,10),{x:bx,y:PH-byTop,color:pc(cr?C.ok:C.bad)});
+    pdfText(page,bt,bx+bW-11,PH-(byTop+14.3),{size:bs,bold:true,base:'rtl',fontAr,fontL:boldL,color:pc(C.white),align:'right'});
+    const amt=Math.abs(Number(t.amount)||0),amtStr=(cr?'+':'-')+pdfMoney(amt);
+    const as=pdfFitLatin(boldL,amtStr,13,136,10);
+    pdfRight(page,amtStr,rAmt,bTop,boldL,pc(cr?C.ok:C.bad),as);
+    const balStr=pdfMoney(bal||0),bsz=pdfFitLatin(boldL,balStr,12,126,10);
+    pdfRight(page,balStr,rBal,bTop,boldL,pc(bal>0?C.ok:bal<0?C.bad:C.mut),bsz);
+  }
+  const dColor=lay.empty?C.mut:C.ink,dTop=hasTop?34.5:17.5;
+  lay.lines.forEach((ln,i)=>{
+    pdfText(page,ln,R-LPDF.padR,PH-(yTop+dTop+i*LPDF.detailLineH),{size:LPDF.detailSize,fontAr,fontL,color:pc(dColor),align:'right'});
+  });
+  return yTop+h;
+}
+function lpdfEmpty(ctx,yTop,msg){
+  const p=ctx.page,PH=PDF_A4[1],{M,W,PW}=lpdfCols(),h=96;
+  p.drawSvgPath(pdfRoundPath(W,h,10),{x:M,y:PH-yTop,color:pc(LPDF.soft),borderColor:pc(LPDF.border),borderWidth:0.8});
+  p.drawCircle({x:PW/2,y:PH-(yTop+32),size:14,color:pc(C.brandSoft)});
+  p.drawLine({start:{x:PW/2-6,y:PH-(yTop+32)},end:{x:PW/2+6,y:PH-(yTop+32)},thickness:1.8,color:pc(C.brand)});
+  pdfText(p,msg,PW/2,PH-(yTop+68),{size:12.5,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.mut),align:'center'});
+  return yTop+h;
+}
+function lpdfStartPage(ctx,o,first){
+  pdfNewPage(ctx);
+  lpdfPageHeader(ctx,{titleSegs:o.titleSegs,subtitleSegs:o.subtitleSegs,metaSegs:o.metaSegs,compact:!first});
+  let yTop=first?110:72;
+  if(first)yTop=lpdfSummary(ctx,yTop,o.cards)+14;
+  return lpdfTableHead(ctx,yTop)+7;
+}
+function lpdfFinishing(ctx){
+  const pages=ctx.doc.getPages(),{M,PW}=lpdfCols();
+  pages.forEach((p,i)=>{
+    p.drawLine({start:{x:M,y:38},end:{x:PW-M,y:38},thickness:0.7,color:pc(C.line)});
+    pdfText(p,bizName(),M,24,{size:8.5,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.mut),align:'left'});
+    pdfText(p,'Powered by Paiwand Softwares',PW/2,24,{size:8.5,bold:true,fontAr:ctx.fontAr,fontL:ctx.fontL,color:pc([130,140,155]),align:'center'});
+    pdfText(p,'صفحه '+(i+1)+' / '+pages.length,PW-M,24,{size:8.5,bold:true,base:'rtl',fontAr:ctx.fontAr,fontL:ctx.fontL,color:pc(C.mut),align:'right'});
+  });
 }
 async function downloadLedgerPdf(){
   try{
@@ -4363,29 +4545,55 @@ async function downloadLedgerPdf(){
   const st=accStat(a.id,ledCurr);
   toast('Building PDF...');
   let ctx;try{ctx=await pdfMakeDoc()}catch(e){toast('PDF library: '+(e&&e.message?e.message:e),'err');return}
-  const PH=PDF_A4[1],M=14,PW=PDF_A4[0],y=yt=>PH-yt;
-  const title='د '+(a.name||'-')+' کهاته';
-  const subtitle=[new Date().toLocaleDateString('en-GB'),PDF_LBL.currency+' : '+currName(ledCurr)];
-  pdfNewPage(ctx);pdfHeaderBar(ctx,title,subtitle);
-  let yTop=114;
-  const metaParts=[a.contact,a.city].filter(Boolean);
-  if(metaParts.length){pdfText(ctx.page,metaParts.join('   -   '),PW-M,y(yTop),{size:9,bold:true,fontAr:ctx.fontAr,fontL:ctx.boldL,color:pc(C.mut),align:'right'});yTop+=18}
-  yTop+=6;
-  let run=st.ob;const balMap={};
-  ((IX().byKey[a.id+'|'+ledCurr])||[]).forEach(t=>{run+=isCr(t)?Number(t.amount)||0:-(Number(t.amount)||0);balMap[t.id]=run});
-  yTop=pdfLedgerHead(ctx,yTop);
-  rows.forEach((t,i)=>{
-    if(yTop>PH-56){pdfNewPage(ctx);pdfHeaderBar(ctx,title,subtitle);yTop=116;yTop=pdfLedgerHead(ctx,yTop)}
-    yTop=pdfLedgerRow(ctx,yTop,t,balMap[t.id]||0,i%2===1);
-  });
-  yTop+=18;
-  if(yTop>PH-106){pdfNewPage(ctx);pdfHeaderBar(ctx,title,subtitle);yTop=116}
-  pdfStatCards(ctx,yTop,[
+  const PH=PDF_A4[1];
+  const opts={
+    titleSegs:[
+      {t:'د',size:19.5,bold:true,color:C.bar,gapAfter:8},
+      {t:String(a.name||'-'),size:19.5,bold:true,color:C.bar,gapAfter:8},
+      {t:'کهاته',size:19.5,bold:true,color:C.bar,gapAfter:0}
+    ],
+    subtitleSegs:[
+      {t:new Date().toLocaleDateString('en-GB'),size:10.5,bold:true,color:C.bar,gapAfter:16},
+      {t:PDF_LBL.currency,size:10.5,bold:true,color:C.mut,gapAfter:5},
+      {t:currName(ledCurr),size:10.5,bold:true,color:C.mut,gapAfter:0}
+    ],
+    metaSegs:[]
+  };
+  opts.metaSegs.push({t:rows.length+' ننوتنې',size:10,bold:true,color:C.mut,gapAfter:18});
+  if(a.city)opts.metaSegs.push({t:String(a.city),size:10,bold:true,color:C.mut,gapAfter:18});
+  if(a.contact)opts.metaSegs.push({t:String(a.contact),size:10,bold:true,color:C.mut,gapAfter:0});
+  opts.cards=[
     {label:PDF_LBL.tCredit,value:pdfMoney(st.c),color:C.ok,bg:C.okBg},
     {label:PDF_LBL.tDebit,value:pdfMoney(st.d),color:C.bad,bg:C.badBg},
     {label:PDF_LBL.balance,value:pdfMoney(st.bal),color:st.bal<0?C.bad:C.brand,bg:st.bal<0?C.badBg:C.brandSoft}
-  ]);
-  pdfFinishing(ctx);
+  ];
+  let run=st.ob;const balMap={};
+  ((IX().byKey[a.id+'|'+ledCurr])||[]).forEach(t=>{run+=isCr(t)?Number(t.amount)||0:-(Number(t.amount)||0);balMap[t.id]=run});
+  let yTop=lpdfStartPage(ctx,opts,true);
+  const bottom=PH-LPDF.pageBottom,freshTop=109,freshMax=bottom-freshTop;
+  rows.forEach((t,i)=>{
+    const lay=lpdfRowLayout(ctx,t),bal=balMap[t.id]||0;
+    if(lay.h<=freshMax){
+      if(yTop+lay.h>bottom)yTop=lpdfStartPage(ctx,opts,false);
+      yTop=lpdfRow(ctx,yTop,t,bal,lay,i%2===1,true)+LPDF.rowGap;
+      return;
+    }
+    // A detail long enough to exceed a whole page continues on the next page
+    // instead of running into the footer.
+    let lines=lay.lines.slice(),first=true;
+    while(lines.length){
+      const baseH=first?31:14;
+      if(yTop+baseH+LPDF.detailLineH>bottom)yTop=lpdfStartPage(ctx,opts,false);
+      const cap=Math.max(1,Math.floor((bottom-yTop-baseH)/LPDF.detailLineH));
+      const chunk=lines.splice(0,cap);
+      const cl=Object.assign({},lay,{lines:chunk,h:baseH+chunk.length*LPDF.detailLineH});
+      yTop=lpdfRow(ctx,yTop,t,bal,cl,i%2===1,first)+LPDF.rowGap;
+      first=false;
+      if(lines.length)yTop=lpdfStartPage(ctx,opts,false);
+    }
+  });
+  if(!rows.length)lpdfEmpty(ctx,yTop,'هیڅ ننوتنې ونه موندل شوې');
+  lpdfFinishing(ctx);
   const bytes=await ctx.doc.save();
   deliverBlob(safeName(a.name)+'-'+ledCurr+'-ledger.pdf',new Blob([bytes],{type:'application/pdf'}),'Ledger PDF ready');
   }catch(e){console.error('ledger pdf failed',e);toast('PDF error: '+(e&&e.message?e.message:e),'err');}
