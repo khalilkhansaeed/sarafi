@@ -1519,6 +1519,7 @@ html{scroll-behavior:auto!important}
     </div>
     <div class="mfoot" style="flex-direction:column;gap:9px">
       <button class="btn btn-g" id="txmSaveNew" onclick="saveEntry(true)" style="display:none"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>Save &amp; new</button>
+      <button class="btn btn-dg" id="txmDelete" onclick="deleteEntryFromEditor()" style="display:none">Delete</button>
       <div style="display:flex;gap:9px">
         <button class="btn btn-g" onclick="closeEntry()">Cancel</button>
         <button class="btn btn-p" id="txmSave" onclick="saveEntry()">Save Entry</button>
@@ -5828,6 +5829,146 @@ async function findPairTxns(doc,target){
   }
   return docs.length?docs:[doc];
 }
+/* ---------- cross-branch linked transactions ----------
+   A cross-branch hawala can be saved as up to four records: the branch
+   account leg plus an optional customer leg in each book. All legs carry the
+   original pending id (linkedFromTxnId), and the two legs in one book also
+   share a pairId. Older customer legs may only have pairId, so resolve links
+   through linkedFromTxnId, pairId and the original pending record. */
+function findOriginalPending(root){
+  const id=String(root||'');
+  if(!id)return null;
+  return (PENDING||[]).find(p=>p&&String(p.id)===id)||null;
+}
+function txMatchesOriginalCustomer(t,orig,branch){
+  if(!t||!orig||t.deleted===true)return false;
+  if(String(t.branch||'')!==String(branch||''))return false;
+  if(String(t.date||'')!==String(orig.date||''))return false;
+  if(Number(t.amount)!==Number(orig.amount))return false;
+  if(String(t.currency||'')!==String(orig.currency||''))return false;
+  if(orig.hawalaNo!=null&&String(orig.hawalaNo)!==''&&String(t.hawalaNo||'')!==String(orig.hawalaNo))return false;
+  if(orig.pageNo!=null&&Number(orig.pageNo||0)!==Number(orig.pageNo))return false;
+  if(String(t.originBranch||'')!==String(orig.fromBranch||''))return false;
+  const acc=getAcc(t.accountId)||{};
+  if(String(acc.type||'')==='branch')return false;
+  const cid=String(orig.counterpartCustomerId||''),sid=String(orig.senderCustomerId||'');
+  return !!((cid&&String(t.accountId||'')===cid)||(sid&&String(t.accountId||'')===sid));
+}
+function collectLinkedTxns(root,branch,opts){
+  opts=opts||{};
+  const br=String(branch||'');
+  const rootStr=String(root||'');
+  const orig=opts.originalPending!==undefined?opts.originalPending:findOriginalPending(rootStr);
+  const out=new Map();
+  const add=t=>{if(t&&t.deleted!==true&&t.id&&String(t.branch||'')===br)out.set(String(t.id),t)};
+  if(rootStr){
+    (DATA.txns||[]).forEach(t=>{if(t&&t.deleted!==true&&String(t.linkedFromTxnId||'')===rootStr)add(t)});
+    // Receiver legs created on accept use deterministic ids.
+    add((DATA.txns||[]).find(t=>t&&t.deleted!==true&&String(t.id)==='txn_'+rootStr+'a'));
+    add((DATA.txns||[]).find(t=>t&&t.deleted!==true&&String(t.id)==='txn_'+rootStr+'b'));
+  }
+  const ids=[].concat(opts.extraIds||[],(opts.pending&&opts.pending.remoteTxnIds)||[]);
+  if(orig)ids.push(...(orig.txnIds||[]),...(orig.localTxnIds||[]));
+  if(ids.length){
+    const set=new Set(ids.filter(Boolean).map(String));
+    (DATA.txns||[]).forEach(t=>{if(t&&t.deleted!==true&&set.has(String(t.id)))add(t)});
+  }
+  const pairIds=new Set();
+  [...out.values()].forEach(t=>{if(t.pairId)pairIds.add(String(t.pairId))});
+  if(pairIds.size){
+    (DATA.txns||[]).forEach(t=>{if(t&&t.deleted!==true&&t.pairId&&pairIds.has(String(t.pairId)))add(t)});
+  }
+  if(orig)(DATA.txns||[]).forEach(t=>{if(txMatchesOriginalCustomer(t,orig,br))add(t)});
+  return [...out.values()];
+}
+function crossLinkInfoForTxn(t){
+  if(!t)return null;
+  const br=String(t.branch||sessionBookBranch()||'');
+  let root=String(t.linkedFromTxnId||'');
+  let orig=null;
+  if(root)orig=findOriginalPending(root);
+  if(!root&&t.pairId){
+    const mate=(DATA.txns||[]).find(x=>x&&x.deleted!==true&&x.id!==t.id&&x.pairId===t.pairId&&x.linkedFromTxnId);
+    if(mate){root=String(mate.linkedFromTxnId);orig=findOriginalPending(root)}
+  }
+  if(!root){
+    const cand=(PENDING||[]).find(p=>{
+      if(!p||p.type)return false;
+      const tgt=String(t.counterpartBranchName||'');
+      const toB=String(p.toBranchAccountName||''),fromB=String(p.fromBranch||'');
+      const mirrorMatch=toB===br&&fromB===String(t.originBranch||'');
+      const originMatch=fromB===br&&tgt&&toB===tgt;
+      if(!mirrorMatch&&!originMatch)return false;
+      return txMatchesOriginalCustomer(t,p,br);
+    });
+    if(cand){root=String(cand.id);orig=cand}
+  }
+  if(!root)return null;
+  let items=collectLinkedTxns(root,br,{extraIds:[t.id],originalPending:orig});
+  if(!items.some(x=>x.id===t.id))items=items.concat([t]);
+  let originBranch=String((orig&&orig.fromBranch)||t.originBranch||'');
+  if(!originBranch){
+    const b=items.find(x=>String(x.originBranch||''));
+    if(b)originBranch=String(b.originBranch||'');
+  }
+  if(!originBranch)originBranch=br;
+  let remoteBranch='';
+  if(originBranch&&originBranch!==br)remoteBranch=originBranch;
+  else{
+    remoteBranch=String(t.counterpartBranchName||(orig&&orig.toBranchAccountName)||'');
+    if(!remoteBranch){
+      const bl=items.find(x=>String(((getAcc(x.accountId)||{}).type)||'')==='branch');
+      if(bl)remoteBranch=String((getAcc(bl.accountId)||{}).name||'');
+    }
+  }
+  return {root,br,orig,items,originBranch,remoteBranch};
+}
+function remoteIdsForCross(info,t){
+  const out=[],root=String((info&&info.root)||''),br=String((info&&info.br)||'');
+  if(!root)return out;
+  const isOrigin=String((info&&info.originBranch)||'')===br;
+  if(isOrigin){
+    out.push('txn_'+root+'a');
+    const cp=(info.orig&&(info.orig.counterpartCustomerId||info.orig.counterpartCustomerName))||
+      t.counterpartCustomerId||t.counterpartCustomerName;
+    if(cp)out.push('txn_'+root+'b');
+  }else if(info.orig){
+    out.push(...(info.orig.txnIds||[]),...(info.orig.localTxnIds||[]));
+  }
+  const localIds=new Set(((info&&info.items)||[]).map(x=>String(x.id)));
+  return [...new Set(out.map(String).filter(id=>id&&!localIds.has(id)))];
+}
+async function cancelNormalTargets(p){
+  const target=String(pendBranch(p)||sessionBookBranch()||'');
+  const root=String(p.relatedPendingId||p.linkedFromTxnId||'');
+  const orig=findOriginalPending(root);
+  const ids=(p.txnIds||[]).concat(p.localTxnIds||[]);
+  let fetched=[];
+  try{fetched=await resolveTxnsByIds(ids)}catch(e){}
+  const map=new Map();
+  fetched.forEach(t=>{if(t&&t.deleted!==true&&String(t.branch||'')===target)map.set(String(t.id),t)});
+  collectLinkedTxns(root,target,{extraIds:ids,originalPending:orig}).forEach(t=>map.set(String(t.id),t));
+  if(!map.size){
+    const aid=p.originalAccountId||p.toBranchAccountId;
+    const alt=(DATA.txns||[]).find(t=>t&&t.deleted!==true&&t.accountId===aid&&Number(t.amount)===Number(p.amount)&&t.currency===p.currency&&String(t.date||'')===String(p.date||'')&&String(t.hawalaNo||'')===String(p.hawalaNo||''));
+    if(alt)map.set(String(alt.id),alt);
+  }
+  return [...map.values()];
+}
+async function deleteTargetListFor(p,target){
+  const root=String(p.linkedFromTxnId||p.relatedPendingId||'');
+  const orig=findOriginalPending(root);
+  const extra=(p.txnIds||[]).concat(p.localTxnIds||[]);
+  let list=collectLinkedTxns(root,target,{extraIds:extra,originalPending:orig,pending:p});
+  if(!list.length&&root&&fdb&&navigator.onLine){
+    try{
+      const docs=await readAllDocs('txns',q=>q.where('linkedFromTxnId','==',root));
+      (docs||[]).forEach(d=>{if(d&&d.deleted!==true&&String(d.branch||'')===String(target))addTxnLocal(Object.assign({id:d.id},d))});
+      list=collectLinkedTxns(root,target,{extraIds:extra,originalPending:orig,pending:p});
+    }catch(e){}
+  }
+  return list;
+}
 function editGroup(p){
   const first=String(((p.txnIds||[])[0])||'');
   if(!first)return [p];
@@ -5857,7 +5998,7 @@ async function previewNormal(p){
   if(!fromAcct)w='The '+String(p.fromBranch||'')+' branch account is not loaded. Fetch and try again.';
   const already=fromAcct?DATA.txns.find(t=>t&&t.deleted!==true&&t.linkedFromTxnId===p.id&&String(t.branch||'')===target&&t.accountId===fromAcct.id):null;
   if(already){
-    w='This hawala is already mirrored in your book. Accepting will only close the request.';
+    w='This request is already mirrored in your book. Accepting will only close the request.';
   }else if(fromAcct){
     const et=flipEntry(p.entryType),before=accStat(fromAcct.id,p.currency).bal,amt=Number(p.amount)||0;
     items.push(pvItem('create',fromAcct.name,et,p.currency,amt,before,before+pvDelta(et,amt),{detail:flipDetail(p.entryDetail||p.detail,et),date:p.date,pageNo:p.pageNo,hawalaNo:p.hawalaNo}));
@@ -5916,25 +6057,15 @@ async function previewEdit(p){
 async function previewDelete(p){
   const target=pendBranch(p);
   const fromAcct=await resolveBranchAccount(p.fromBranch);
-  const doc=await findCounterpart(p,target,fromAcct);
-  if(!doc)return {items:[],changes:[],warn:'',note:'The counterpart entry is already gone. Accepting will close this request without changing your ledger.',ok:true,ctx:{fromAcct,doc:null,target,list:[]}};
-  // A cross-branch hawala is one logical entry. The receiving book can hold more
-  // than one leg for it (the branch account plus a customer leg), so accepting a
-  // delete must remove every leg it created — not just the first match.
-  const list=await findPairTxns(doc,target);
-  if(p.linkedFromTxnId){
-    (DATA.txns||[]).forEach(t=>{
-      if(!t||t.deleted===true||!t.id)return;
-      if(String(t.linkedFromTxnId||'')!==String(p.linkedFromTxnId))return;
-      if(String(t.branch||'')!==target)return;
-      if(!list.some(x=>x.id===t.id))list.push(t);
-    });
+  const list=await deleteTargetListFor(p,target);
+  if(!list.length){
+    return {items:[],changes:[],warn:'',note:'The linked entries are already gone. Accepting will close this request without changing your ledger.',ok:true,ctx:{fromAcct,doc:null,target,list:[]}};
   }
   const items=list.map(t=>{
     const b=accStat(t.accountId,t.currency).bal;
     return pvItem('delete',(getAcc(t.accountId)||{}).name||t.accountId,t.entryType,t.currency,t.amount,b,b-pvDelta(t.entryType,t.amount),{detail:t.detail,date:t.date,pageNo:t.pageNo,hawalaNo:t.hawalaNo});
   });
-  return {items,changes:[],warn:'',note:'',ok:true,ctx:{fromAcct,doc,target,list}};
+  return {items,changes:[],warn:'',note:list.length>1?('This removes all '+list.length+' linked entries in your book.'):'',ok:true,ctx:{fromAcct,doc:list[0],target,list}};
 }
 async function previewCancel(p){
   const target=pendBranch(p);
@@ -5986,13 +6117,9 @@ async function previewCancel(p){
     const d=p.deletedData,before=accStat(d.accountId,d.currency).bal;
     items.push(pvItem('create',(getAcc(d.accountId)||{}).name||d.accountId,d.entryType,d.currency,d.amount,before,before+pvDelta(d.entryType,d.amount),{detail:d.detail,date:d.date,pageNo:d.pageNo,hawalaNo:d.hawalaNo}));
   }else{
-    let list=await resolveTxnsByIds((p.txnIds||[]).concat(p.localTxnIds||[]));
-    if(!list.length){
-      const aid=p.originalAccountId||p.toBranchAccountId;
-      const alt=DATA.txns.find(t=>t&&t.deleted!==true&&t.accountId===aid&&Number(t.amount)===Number(p.amount)&&t.currency===p.currency&&String(t.date||'')===String(p.date||'')&&String(t.hawalaNo||'')===String(p.hawalaNo||''));
-      if(alt)list=[alt];
-    }
+    const list=await cancelNormalTargets(p);
     if(!list.length)w='The original entry is not on this device. Accepting will close the request.';
+    if(list.length>1)w='';
     list.forEach(t=>{
       const before=accStat(t.accountId,t.currency).bal;
       items.push(pvItem('delete',(getAcc(t.accountId)||{}).name||t.accountId,t.entryType,t.currency,t.amount,before,before-pvDelta(t.entryType,t.amount),{detail:t.detail,date:t.date,pageNo:t.pageNo,hawalaNo:t.hawalaNo}));
@@ -6004,7 +6131,7 @@ async function previewDecline(p){
   const fromAcct=await resolveBranchAccount(p.fromBranch);
   let note='',w='';
   if(p.type==='cancellation'){
-    note='The original hawala request will be sent back to '+String(p.fromBranch||'')+'.';
+    note='The original request will be sent back to '+String(p.fromBranch||'')+'.';
   }else if(p.type==='edit'||p.type==='delete'){
     note='A cancellation request will be sent to '+String(p.fromBranch||'')+'. Your counterpart entry stays as it is until they accept.';
   }else{
@@ -6029,7 +6156,7 @@ function closePendingPreview(){if(_pendBusy)return;_pendAction=null;closeModal('
 function renderPendingPreview(){
   const a=_pendAction;if(!a)return;
   const p=a.p,pv=a.pv;
-  const type=!p.type?'Hawala':p.type==='edit'?'Edit request':p.type==='delete'?'Delete request':'Cancellation';
+  const type=!p.type?((p.darak?String(p.darak)+' request':'Hawala request')):p.type==='edit'?'Edit request':p.type==='delete'?'Delete request':'Cancellation';
   $('#pendTitle').textContent=(a.mode==='accept'?'Accept ':'Decline ')+type;
   let html='<div class="pvsum"><b>'+esc(type)+'</b> · '+esc(fdate(p.date))+'<br>'
     +'<b>'+esc(p.fromBranch||'—')+'</b> → <b>'+esc(p.toBranchAccountName||'—')+'</b><br>'
@@ -6051,7 +6178,7 @@ function renderPendingPreview(){
   $('#pendBody').innerHTML=html;
   const ok=$('#pendOk');
   ok.disabled=!pv.ok||_pendBusy;
-  ok.textContent=a.mode==='accept'?(p.type==='edit'?'Apply edit':p.type==='delete'?'Delete entries':p.type==='cancellation'?'Accept cancellation':'Accept hawala'):(p.type==='cancellation'?'Decline & resend hawala':'Decline & send request');
+  ok.textContent=a.mode==='accept'?(p.type==='edit'?'Apply edit':p.type==='delete'?'Delete entries':p.type==='cancellation'?'Accept cancellation':('Accept '+(p.darak||'entry'))):(p.type==='cancellation'?'Decline & resend request':'Decline & send request');
 }
 function pendStatusPatch(p,status,now){
   const o={status,branch:pendDocBranch(p)};
@@ -6131,7 +6258,8 @@ function execNormalAccept(p,pv,now){
       const id2='txn_'+p.id+'b';
       const d2={id:id2,date:p.date,pageNo:p.pageNo!=null?p.pageNo:null,accountId:cust.id,entryType:cet,
         darak:p.darak,currency:p.currency,amount:Number(p.amount)||0,hawalaNo:p.hawalaNo||null,
-        detail:flipDetail(p.entryDetail||p.detail,cet)||null,pairId,branch:target,originBranch:p.fromBranch||'',createdAt:now,updatedAt:now};
+        detail:flipDetail(p.entryDetail||p.detail,cet)||null,linkedFromTxnId:p.id,
+        counterpartBranchName:p.fromBranch||'',pairId,branch:target,originBranch:p.fromBranch||'',createdAt:now,updatedAt:now};
       ops.push({type:'set',col:'txns',id:id2,data:d2,_new:true});
       ops.push(auditOp('add',d2,null));
     }
@@ -6257,15 +6385,21 @@ async function repairDeletedLinkLeftovers(){
   const now=new Date().toISOString();
   const seen=new Set(),ops=[];
   (PENDING||[]).forEach(p=>{
-    if(!p||p.type!=='delete'||p.status!=='accepted'||!p.linkedFromTxnId)return;
-    if(String(p.toBranchAccountName||'')!==myBranch)return;
-    const target=String(p.toBranchAccountName||'');
-    const keepId=String((p.deletedData&&p.deletedData.id)||'');
-    (DATA.txns||[]).forEach(t=>{
+    if(!p||p.status!=='accepted')return;
+    const isDelete=p.type==='delete'&&!!p.linkedFromTxnId&&
+      (String(p.toBranchAccountName||'')===myBranch||String(p.fromBranch||'')===myBranch);
+    const isCancel=p.type==='cancellation'&&!p.editPendingId&&!p.deletedData&&
+      !(Array.isArray(p.deletedDataList)&&p.deletedDataList.length)&&
+      String(p.toBranchAccountName||'')===myBranch&&!!String(p.relatedPendingId||p.linkedFromTxnId||'');
+    if(!isDelete&&!isCancel)return;
+    const root=String(isDelete?p.linkedFromTxnId:(p.relatedPendingId||p.linkedFromTxnId));
+    const orig=findOriginalPending(root);
+    const list=collectLinkedTxns(root,myBranch,{
+      extraIds:(p.txnIds||[]).concat(p.localTxnIds||[]),
+      originalPending:orig,pending:isDelete?p:null
+    });
+    list.forEach(t=>{
       if(!t||t.deleted===true||!t.id||seen.has(t.id))return;
-      if(String(t.linkedFromTxnId||'')!==String(p.linkedFromTxnId))return;
-      if(String(t.branch||'')!==target)return;
-      if(t.id===keepId)return;
       seen.add(t.id);
       const del=Object.assign({},t,{deleted:true,deletedAt:now,updatedAt:now});
       ops.push({type:'delete',col:'txns',id:t.id,data:del});
@@ -6327,13 +6461,18 @@ async function execCancelAccept(p,pv,now){
     const d=p.deletedData;
     if(d&&d.id){ops.push({type:'set',col:'txns',id:d.id,data:d,_new:false});ops.push(auditOp('add',d,null))}
   }else{
-    let ids=(p.txnIds||[]).concat(p.localTxnIds||[]).slice();
-    if(!ids.length){
-      const aid=p.originalAccountId||p.toBranchAccountId;
-      const alt=DATA.txns.find(t=>t&&t.deleted!==true&&t.accountId===aid&&Number(t.amount)===Number(p.amount)&&t.currency===p.currency&&String(t.date||'')===String(p.date||'')&&String(t.hawalaNo||'')===String(p.hawalaNo||''));
-      if(alt)ids=[alt.id];
-    }
-    ids.forEach(id=>{
+    const list=await cancelNormalTargets(p);
+    const seen=new Set();
+    list.forEach(t=>{
+      if(!t||!t.id)return;
+      seen.add(t.id);
+      const del=Object.assign({},t,{deleted:true,deletedAt:now,updatedAt:now,branch:String(t.branch||pendBranch(p))});
+      ops.push({type:'delete',col:'txns',id:t.id,data:del});
+      ops.push(auditOp('delete',Object.assign({},t,{deleted:true}),t));
+    });
+    (p.txnIds||[]).concat(p.localTxnIds||[]).forEach(id=>{
+      if(!id||seen.has(id))return;
+      seen.add(id);
       const t=DATA.txns.find(x=>x.id===id)||null;
       const del=t?Object.assign({},t,{deleted:true,deletedAt:now,updatedAt:now,branch:String(t.branch||pendBranch(p))}):{id,deleted:true,deletedAt:now,updatedAt:now,branch:pendBranch(p)};
       ops.push({type:'delete',col:'txns',id,data:del});
@@ -6905,6 +7044,16 @@ const WRITABLE_TYPES={customer:1,tijari:1,cash:1,currency:1};
 const DARAKS=['نغدي','چيک','حواله','انلاين','خريد','فروش'];
 const EXCH_DARAKS=['خريد','فروش'];
 function isExchangeDarak(d){return d==='خريد'||d==='فروش'}
+/* Another branch's ledger account forwards every darak to that branch
+   except profit (منافع) and the buy/sell exchange sides. */
+function forwardsToOtherBranch(darak){
+  const v=String(darak||'').trim();
+  return !!v && !['منافع','خريد','فروش'].includes(v);
+}
+function crossDarakList(){
+  const list=DARAKS.filter(forwardsToOtherBranch);
+  return list.length?list:['حواله'];
+}
 function isCurrencyAcct(a){return !!a&&String(a.type||'')==='currency'}
 function isBranchAcct(a){return !!a&&String(a.type||'')==='branch'}
 function aedOfficeAccounts(){
@@ -7558,7 +7707,7 @@ function openEntry(type){
     aedOfficeId:offices.length?offices[0].id:'',aedUseOffice:aedOfficeEnabled(),aedUseCust:false,include2ndPair:false,
     counterpartId:'',counterpartName:'',counterpartType:'',counterpartEntryType:et,
     localCustId:'',localCustName:'',localCustType:'',orig:null};
-  if(cross&&!_entry.hawala){const h=nextHawalaNo(a.id,_entry.currency,_entry.entryType);if(h)_entry.hawala=h}
+  if(cross&&_entry.darak==='حواله'&&!_entry.hawala){const h=nextHawalaNo(a.id,_entry.currency,_entry.entryType);if(h)_entry.hawala=h}
   paintEntry();
   openEntrySheet();
   if(_entry.exchange)setTimeout(revealExchange,150);
@@ -7578,14 +7727,14 @@ function openEntryEdit(id){
   }
   const tm=t.time||(t.updatedAt?(function(){const d=new Date(t.updatedAt);return isNaN(d)?'':String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')})():nowHM());
   if(String(a.type||'')==='branch'){
-    if(!t.linkedFromTxnId){toast('Only linked hawala entries can be changed here','err');return}
+    if(!t.linkedFromTxnId){toast('Only linked cross-branch entries can be changed here','err');return}
     if(linkedCustomer(t)&&!isCrossOrigin(t)){
       const lp=linkPending(t);
-      toast('This hawala is mirrored from '+String((lp&&lp.fromBranch)||'the other branch')+' — edit it there','err');return;
+      toast('This entry is mirrored from '+String((lp&&lp.fromBranch)||'the other branch')+' — edit it there','err');return;
     }
     _entry={mode:'editLinked',txnId:t.id,pairTxnId:null,accountId:t.accountId,entryType:t.entryType||JAMA,
       date:String(t.date||todayLocalIso()),time:tm,page:String(t.pageNo||autoPageNo(t.date,t.accountId)),currency:t.currency||'PKR',
-      amount:String(Number(t.amount)||''),darak:'حواله',hawala:t.hawalaNo!=null?String(t.hawalaNo):'',
+      amount:String(Number(t.amount)||''),darak:t.darak||'حواله',hawala:t.hawalaNo!=null?String(t.hawalaNo):'',
       detail:(t.userDetail!=null?String(t.userDetail):detailNote(t.detail,t.entryType,t.darak,t.localCustomerName||'',t.hawalaNo,[t.counterpartCustomerName])),
       partyId:'',
       counterpartId:t.counterpartCustomerId||'',counterpartName:t.counterpartCustomerName||'',
@@ -7679,7 +7828,7 @@ function paintEntry(){
   const cross=isCrossBranchTarget(a);
   const mainCur=isCurrencyAcct(a), partyCur=isCurrencyAcct(p);
   const tgt=branchNameOf(a)||String(a.name||'');
-  if(cross&&_entry.darak!=='حواله')_entry.darak='حواله';
+  if(cross&&!forwardsToOtherBranch(_entry.darak))_entry.darak='حواله';
   let exch=!!_entry.exchange||mainCur||partyCur||isExchangeDarak(_entry.darak);
   if(cross)exch=false;
   _entry.exchange=exch;
@@ -7699,8 +7848,9 @@ function paintEntry(){
     _entry.currExch='';_entry.currAmount='';_entry.rate='';_entry.destCurrAmount='';_entry.destRate='';
   }
   const xTitle=_entry.currExch?('Exchange · '+(_entry.entryType===JAMA?'Sell ':'Buy ')+_entry.currExch):'Exchange';
-  $('#txmTitle').textContent=linkedEdit?('Edit Hawala to '+(tgt||'branch')):
-    (cross?('Hawala to '+(tgt||'branch')):
+  const crossTitle=_entry.darak||'Entry';
+  $('#txmTitle').textContent=linkedEdit?('Edit '+crossTitle+' to '+(tgt||'branch')):
+    (cross?((_entry.mode==='new'?'New ':'')+crossTitle+' to '+(tgt||'branch')):
       (editGroup?'Edit Exchange':(exch?xTitle:(isEdit?'Edit Entry':(_entry.entryType===JAMA?'New Credit Entry':'New Debit Entry')))));
   $('#txmAv').textContent=String(a.name||'A').trim().charAt(0).toUpperCase()||'A';
   $('#txmAcc').textContent=a.name||'—';
@@ -7718,7 +7868,7 @@ function paintEntry(){
   const derivedDarak=legDarak(_entry.entryType);
   const displayDarak=(mainCur||partyCur)?derivedDarak:_entry.darak;
   let dl;
-  if(cross)dl=['حواله'];
+  if(cross)dl=crossDarakList();
   else if(mainCur||partyCur)dl=[displayDarak];
   else dl=['نغدي','چيک','حواله','انلاين',derivedDarak];
   const lockedDarak=!cross&&(mainCur||partyCur);
@@ -7888,13 +8038,24 @@ function paintEntry(){
     $('#txmLcustNm').textContent=lcName||'No account — none of mine';
     $('#txmLcustX').style.display=lcName?'grid':'none';
     $('#txmLcustNote').textContent=linkedEdit?''
-      :(lcName?'Created in your book now, opposite of the '+String(tgt||'other branch')+' entry, and paired with this hawala.'
+      :(lcName?'Created in your book now, opposite of the '+String(tgt||'other branch')+' entry, and paired with this entry.'
         :'Pick one of your customer or tijari accounts to book your side right away.');
   }
-  const batchNew=_entry.mode==='new'&&!cross;
+  const batchNew=_entry.mode==='new';
   const sn=$('#txmSaveNew');
   if(sn){sn.style.display=batchNew?'':'none';sn.disabled=false}
-  $('#txmSave').textContent=linkedEdit?'Send Edit Request':(cross?'Send Hawala Request':(editGroup?'Save Exchange Changes':(exch?'Save Exchange':(isEdit?'Save Changes':'Save Entry'))));
+  const delBtn=$('#txmDelete');
+  if(delBtn){
+    delBtn.style.display=isEdit?'':'none';
+    delBtn.disabled=false;
+    let dl='Delete entry';
+    if(editGroup)dl='Delete exchange';
+    else if(linkedEdit)dl='Delete linked transaction';
+    else if(_entry.pairTxnId&&_entry.origSib)dl='Delete both';
+    else if(_entry.orig){const xi=crossLinkInfoForTxn(_entry.orig);if(xi&&xi.items&&xi.items.length>1)dl='Delete all linked'}
+    delBtn.textContent=dl;
+  }
+  $('#txmSave').textContent=linkedEdit?'Send Edit Request':(cross?('Send '+(_entry.darak||'Entry')+' Request'):(editGroup?'Save Exchange Changes':(exch?'Save Exchange':(isEdit?'Save Changes':'Save Entry'))));
   $('#txmSave').disabled=false;
   if(exch)entryCalcExchange();
   else entryPreview();
@@ -7910,7 +8071,7 @@ function setDarak(v){
   if(!_entry)return;
   const a=getAcc(_entry.accountId);
   const p=_entry.partyId?getAcc(_entry.partyId):null;
-  if(isCrossBranchTarget(a)&&v!=='حواله'){toast('Another branch account only takes hawala','err');return}
+  if(isCrossBranchTarget(a)&&!forwardsToOtherBranch(v)){toast('Another branch account cannot take منافع، خريد or فروش','err');return}
   if((isCurrencyAcct(a)||isCurrencyAcct(p))&&!isExchangeDarak(v)){toast('A currency account only takes خريد or فروش','err');return}
   entrySyncForm();
   _entry.darak=v;
@@ -8108,6 +8269,11 @@ function closeEntry(fromPop){
   closeModal('m-tx');
   if(hadHist&&!fromPop){try{history.back()}catch(e){}}
 }
+function deleteEntryFromEditor(){
+  if(!_entry||_entry.mode==='new'||!_entry.txnId)return;
+  const id=_entry.txnId;
+  askDeleteTxn(id,()=>{closeEntry()});
+}
 window.addEventListener('popstate',function(){
   if(_entryHistPushed&&(document.querySelector('#m-party.show')||document.querySelector('#m-cparty.show'))){
     closeModal('m-party');closeModal('m-cparty');
@@ -8130,8 +8296,10 @@ function resetEntryForNext(){
     amount:'',hawala:'',detail:'',partyId:_entry.partyId||'',
     exchange:!!_entry.exchange,currExch:_entry.currExch||'',currAmount:'',rate:'',destCurrAmount:'',destRate:'',
     aedOfficeId:_entry.aedOfficeId||'',aedUseOffice:_entry.aedUseOffice!==false,aedUseCust:false,include2ndPair:false,
-    counterpartId:'',counterpartName:'',counterpartType:'',counterpartEntryType:_entry.entryType,
-    localCustId:'',localCustName:'',localCustType:'',orig:null};
+    counterpartId:_entry.counterpartId||'',counterpartName:_entry.counterpartName||'',
+    counterpartType:_entry.counterpartType||'',counterpartEntryType:_entry.entryType,
+    localCustId:_entry.localCustId||'',localCustName:_entry.localCustName||'',
+    localCustType:_entry.localCustType||'',orig:null};
   if(keep.darak==='حواله'){
     const h=nextHawalaNo(keep.accountId,keep.currency,keep.entryType);
     if(h)keep.hawala=h;
@@ -8311,8 +8479,8 @@ async function saveEntry(keepNext){
   const br=writeBranchFor(a);
   if(!br){toast('No branch selected for this write','err');return}
   const cross=isCrossBranchTarget(a);
-  if(cross&&_entry.darak!=='حواله'){toast('Another branch account only takes hawala','err');return}
-  if(cross&&_entry.partyId){toast('A cross-branch hawala cannot have a local party','err');return}
+  if(cross&&!forwardsToOtherBranch(_entry.darak)){toast('Another branch account cannot take منافع، خريد or فروش','err');return}
+  if(cross&&_entry.partyId){toast('A cross-branch entry cannot have a local party','err');return}
   const exchange=!!_entry.exchange&&!cross;
   let amt=Number(_entry.amount)||0;
   if(exchange){
@@ -8352,7 +8520,7 @@ async function saveEntry(keepNext){
     if(String(localCust.id)===String(a.id)){toast('My account must be different from the target account','err');return}
   }
   const wasEdit=_entry.mode==='edit'||_entry.mode==='editLinked'||_entry.mode==='editGroup';
-  const batchNext=keepNext===true&&_entry.mode==='new'&&!cross;
+  const batchNext=keepNext===true&&_entry.mode==='new';
   _entry._saving=true;
   const sbtn=$('#txmSave'),snew=$('#txmSaveNew');
   if(sbtn)sbtn.disabled=true;
@@ -8362,10 +8530,16 @@ async function saveEntry(keepNext){
   const hw=_entry.darak==='حواله'?( _entry.hawala||null):null;
   if(cross){
     const linkedEdit=_entry.mode==='editLinked';
+    const crossLabel=String(_entry.darak||'Entry');
     queueCrossBranchHawala(a,br,now,pageNo,hw,amt,linkedEdit).then(()=>{
       const nm=String(a.name||'the other branch');
+      if(batchNext&&!linkedEdit){
+        toast('Saved · next entry ready');
+        resetEntryForNext();
+        return;
+      }
       closeEntry();
-      toast(linkedEdit?'Edit request queued for '+nm:'Hawala request queued for '+nm);
+      toast(linkedEdit?('Edit request queued for '+nm):(crossLabel+' request queued for '+nm));
       if($('#view-ledger').classList.contains('active'))renderLedger();
     }).catch(e=>{
       toast('Could not queue the request','err');console.warn(e);
@@ -8490,6 +8664,7 @@ async function saveEntry(keepNext){
 }
 function queueCrossBranchHawala(a,br,now,pageNo,hw,amt,linkedEdit){
   const note=String(_entry.detail||'').trim();
+  const darak=String(_entry.darak||'حواله');
   const targetName=branchNameOf(a)||String(a.name||'');
   const cp=_entry.counterpartId?{id:_entry.counterpartId,name:_entry.counterpartName||'',type:_entry.counterpartType||'',entryType:_entry.counterpartEntryType||_entry.entryType}:null;
   const cpName=cp?String(cp.name||''):'';
@@ -8497,7 +8672,7 @@ function queueCrossBranchHawala(a,br,now,pageNo,hw,amt,linkedEdit){
   const lcName=localCust?String(localCust.name||''):String(_entry.localCustName||'');
   // Same shape as Sarafi Software: entry type, darak, my account (or their
   // customer for the mirror), hawala, note, then " — <their customer>".
-  const mainDetail=buildTxnDetail(_entry.entryType,'حواله',lcName,hw||'',note,cpName);
+  const mainDetail=buildTxnDetail(_entry.entryType,darak,lcName,hw||'',note,cpName);
   const pid='pending_'+Date.now()+'_'+Math.random().toString(36).slice(2);
   if(linkedEdit){
     const t=DATA.txns.find(x=>x.id===_entry.txnId&&x.deleted!==true);
@@ -8505,21 +8680,21 @@ function queueCrossBranchHawala(a,br,now,pageNo,hw,amt,linkedEdit){
     const localTxn=t.pairId?DATA.txns.find(x=>x.pairId===t.pairId&&x.id!==t.id&&x.deleted!==true):null;
     const before=linkSnap(t);
     const patch={date:_entry.date,time:_entry.time||null,pageNo,currency:_entry.currency,amount:amt,
-      entryType:_entry.entryType,darak:'حواله',hawalaNo:hw||null,detail:mainDetail||null,userDetail:note||null};
+      entryType:_entry.entryType,darak:darak,hawalaNo:hw||null,detail:mainDetail||null,userDetail:note||null};
     const after=linkSnap(Object.assign({},t,patch));
     let localPatch=null,beforeLocal=null,afterLocal=null;
     if(localTxn){
       const opp=flipEntry(_entry.entryType);
       beforeLocal=linkSnap(localTxn);
       localPatch={date:_entry.date,time:_entry.time||null,pageNo,currency:_entry.currency,amount:amt,
-        entryType:opp,darak:'حواله',hawalaNo:hw||null,
-        detail:buildTxnDetail(opp,'حواله',String(a.name||targetName),hw||'',note,cpName)||null,userDetail:note||null};
+        entryType:opp,darak:darak,hawalaNo:hw||null,
+        detail:buildTxnDetail(opp,darak,String(a.name||targetName),hw||'',note,cpName)||null,userDetail:note||null};
       afterLocal=linkSnap(Object.assign({},localTxn,localPatch));
     }
     const pend={id:pid,type:'edit',fromBranch:br,toBranchAccountId:t.accountId,
       toBranchAccountName:t.counterpartBranchName||targetName,linkedFromTxnId:t.linkedFromTxnId,
       txnIds:[t.id],before,after,date:_entry.date,pageNo:pageNo||null,
-      entryType:_entry.entryType,darak:'حواله',currency:_entry.currency,amount:amt,
+      entryType:_entry.entryType,darak:darak,currency:_entry.currency,amount:amt,
       hawalaNo:hw||null,detail:note||null,entryDetail:mainDetail||null,status:'pending',createdAt:now,branch:br,
       ...(localTxn?{localTxnIds:[localTxn.id],beforeLocal,afterLocal}:{}),
       ...(cp?{counterpartCustomerId:cp.id,counterpartCustomerName:cp.name,counterpartCustomerType:cp.type,
@@ -8539,13 +8714,13 @@ function queueCrossBranchHawala(a,br,now,pageNo,hw,amt,linkedEdit){
   const id1=uidTxn('a');
   const pairId=localCust?('txn_'+Date.now()+'_'+Math.random().toString(36).slice(2,7)):null;
   const txn=Object.assign({id:id1,date:_entry.date,time:_entry.time||null,pageNo,accountId:a.id,
-    entryType:_entry.entryType,darak:'حواله',currency:_entry.currency,amount:amt,
+    entryType:_entry.entryType,darak:darak,currency:_entry.currency,amount:amt,
     rate:null,currExch:null,currAmount:null,hawalaNo:hw||null,detail:mainDetail||null,userDetail:note||null,
     pairId,branch:br,originBranch:br,linkedFromTxnId:pid,counterpartBranchName:targetName,
     createdAt:now,updatedAt:now},cp?{counterpartCustomerId:cp.id,counterpartCustomerName:cp.name,counterpartCustomerType:cp.type}:{},
     localCust?{localCustomerId:localCust.id,localCustomerName:localCust.name||'',localCustomerType:localCust.type||''}:{});
   const pend=Object.assign({id:pid,fromBranch:br,toBranchAccountId:a.id,toBranchAccountName:targetName,
-    txnIds:[id1],date:_entry.date,pageNo:pageNo||null,entryType:_entry.entryType,darak:'حواله',
+    txnIds:[id1],date:_entry.date,pageNo:pageNo||null,entryType:_entry.entryType,darak:darak,
     currency:_entry.currency,amount:amt,hawalaNo:hw||null,detail:note||null,entryDetail:mainDetail||null,
     userDetail:note||null,status:'pending',createdAt:now,branch:br},cp?{counterpartCustomerId:cp.id,counterpartCustomerName:cp.name,
     counterpartCustomerType:cp.type,counterpartCustomerEntryType:cp.entryType}:{});
@@ -8555,9 +8730,9 @@ function queueCrossBranchHawala(a,br,now,pageNo,hw,amt,linkedEdit){
   if(localCust){
     const opp=_entry.entryType===JAMA?BANAM:JAMA;
     const lcId=uidTxn('c');
-    const lcDetail=buildTxnDetail(opp,'حواله',String(a.name||targetName),hw||'',note,cpName);
+    const lcDetail=buildTxnDetail(opp,darak,String(a.name||targetName),hw||'',note,cpName);
     const lcTxn={id:lcId,date:_entry.date,time:_entry.time||null,pageNo,accountId:localCust.id,
-      entryType:opp,darak:'حواله',currency:_entry.currency,amount:amt,
+      entryType:opp,darak:darak,currency:_entry.currency,amount:amt,
       rate:null,currExch:null,currAmount:null,hawalaNo:hw||null,detail:lcDetail||null,userDetail:note||null,
       pairId,branch:writeBranchFor(localCust),originBranch:br,linkedFromTxnId:pid,counterpartBranchName:targetName,
       createdAt:now,updatedAt:now};
@@ -8652,22 +8827,24 @@ function openEntryActions(id){
   let why='',editWhy='';
   if(!isExchangeGroup(t)){
     why=writeBlockReason(a);editWhy=why;
+    const xinfo=crossLinkInfoForTxn(t);
     if(String(a.type||'')==='branch'){
-      if(!t.linkedFromTxnId){why='Only linked hawala entries can be changed here';editWhy=why}
+      if(!t.linkedFromTxnId&&!xinfo){why='Only linked cross-branch entries can be changed here';editWhy=why}
       else if(linkedCustomer(t)&&!isCrossOrigin(t)){
         const lp=linkPending(t);
-        why='This hawala is mirrored from '+String((lp&&lp.fromBranch)||'the other branch')+' — edit it there.';
-        editWhy=why;
-      }else if(linkedCustomer(t)){why='This hawala has a customer leg; delete from this device is not supported yet'}
-    }else if(t.linkedFromTxnId||t.counterpartBranchName){
-      const bt=t.linkedFromTxnId?pairedBranchTxn(t):null;
-      if(bt&&isCrossOrigin(bt)){why='Customer leg of a cross-branch hawala — delete is not supported here.'}
-      else if(bt){
-        const lp=linkPending(bt);
-        why='This hawala is mirrored from '+String((lp&&lp.fromBranch)||'the other branch')+' — edit it there.';
-        editWhy=why;
+        editWhy='This entry is mirrored from '+String((lp&&lp.fromBranch)||'the other branch')+' — edit it there.';
+        why='';
       }
-      else{why='Linked entries can only be changed on their branch account';editWhy=why}
+    }else if(t.linkedFromTxnId||t.counterpartBranchName||xinfo){
+      const bt=(t.linkedFromTxnId&&pairedBranchTxn(t))||(xinfo&&xinfo.items.find(x=>String((getAcc(x.accountId)||{}).type||'')==='branch'))||null;
+      if(bt&&!isCrossOrigin(bt)){
+        const lp=linkPending(bt);
+        editWhy='This entry is mirrored from '+String((lp&&lp.fromBranch)||'the other branch')+' — edit it there.';
+        why='';
+      }else if(!bt){
+        why='';
+        if(!editWhy)editWhy='Linked entries can only be changed on their branch account';
+      }
     }
   }
   const cr=isCr(t);
@@ -8691,10 +8868,11 @@ function deleteFromActions(){
   closeModal('m-txact');
   setTimeout(()=>askDeleteTxn(id),120);
 }
-function askDeleteTxn(id){
+function askDeleteTxn(id,onDone){
   if(!EDITOR)return;
   const t=DATA.txns.find(x=>x.id===id&&x.deleted!==true);
   if(!t)return;
+  const done=()=>{if(typeof onDone==='function'){try{onDone()}catch(e){}}};
   const xgroup=isExchangeGroup(t)?pairLegs(t):[];
   if(xgroup.length){
     const names=[...new Set(xgroup.map(x=>String(((getAcc(x.accountId)||{}).name)||'')))].filter(Boolean);
@@ -8709,6 +8887,7 @@ function askDeleteTxn(id){
       queueTxnWrites(legs,audits).then(()=>{
         toast('Exchange deleted · queued for sync');
         if($('#view-ledger').classList.contains('active'))renderLedger();
+        done();
       }).catch(e=>{console.warn(e);toast('Could not queue the delete','err')});
     },'Delete');
     return;
@@ -8716,16 +8895,19 @@ function askDeleteTxn(id){
   const a=getAcc(t.accountId);
   const why=writeBlockReason(a);
   if(why){toast(why,'err');return}
-  if(String((a||{}).type||'')==='branch'){
-    if(!t.linkedFromTxnId){toast('Only linked hawala entries can be changed here','err');return}
-    if(linkedCustomer(t)){toast('This hawala has a customer leg; edit/delete from this device is not supported yet','err');return}
-    const br=String(t.counterpartBranchName||branchNameOf(a)||'the other branch');
-    openConfirm('Delete this hawala?','Your entry will be removed and a delete request will be sent to '+br+'. If they decline, it comes back for you to restore.',()=>{
+  const info=crossLinkInfoForTxn(t);
+  if(info&&info.items&&info.items.length){
+    const n=info.items.length;
+    const remote=String(info.remoteBranch||t.counterpartBranchName||'');
+    const msg='This transaction is linked across branches. Deleting it removes all '+n+' linked entr'+(n===1?'y':'ies')+' in your book'+
+      (remote?(' and sends a delete request to '+remote+' to remove its branch and customer entries as well'):'')+'. This cannot be undone.';
+    openConfirm('Delete linked transaction?',msg,()=>{
       queueLinkedDelete(t).then(()=>{
-        toast('Delete request queued for '+br);
+        toast('Linked transaction deleted · queued for sync'+(remote?' · request sent to '+remote:''));
         if($('#view-ledger').classList.contains('active'))renderLedger();
-      }).catch(e=>{console.warn(e);toast('Could not queue the delete request','err')});
-    },'Send Delete');
+        done();
+      }).catch(e=>{console.warn(e);toast('Could not queue the delete','err')});
+    },'Delete all');
     return;
   }
   if(t.linkedFromTxnId||t.counterpartBranchName){toast('Linked entries can only be changed on their branch account','err');return}
@@ -8743,25 +8925,49 @@ function askDeleteTxn(id){
     queueTxnWrites(legs,audits).then(()=>{
       toast('Deleted · queued for sync');
       if($('#view-ledger').classList.contains('active'))renderLedger();
+      done();
     });
   },'Delete');
 }
 function queueLinkedDelete(t){
   const now=new Date().toISOString();
   const a=getAcc(t.accountId)||{};
-  const br=String(t.branch||writeBranchFor(a)||sessionBookBranch());
+  const info=crossLinkInfoForTxn(t)||{};
+  const group=(info.items&&info.items.length?info.items.slice():[t]).filter(Boolean);
+  if(!group.some(x=>x.id===t.id))group.push(t);
+  const br=String(info.br||t.branch||writeBranchFor(a)||sessionBookBranch());
+  const remote=String(info.remoteBranch||t.counterpartBranchName||branchNameOf(a)||'');
+  const root=String(info.root||t.linkedFromTxnId||'');
+  const orig=info.orig||findOriginalPending(root);
+  const branchLeg=group.find(x=>String((getAcc(x.accountId)||{}).type||'')==='branch')||group.find(x=>x.id===t.id)||group[0]||t;
   const pid='pending_'+Date.now()+'_'+Math.random().toString(36).slice(2);
-  const snap=JSON.parse(JSON.stringify(t));
-  const pend={id:pid,type:'delete',fromBranch:br,toBranchAccountId:t.accountId,
-    toBranchAccountName:t.counterpartBranchName||branchNameOf(a),linkedFromTxnId:t.linkedFromTxnId,
-    txnIds:[t.id],deletedData:snap,deletedDataList:[snap],fullPair:false,
-    date:t.date,pageNo:t.pageNo||null,entryType:t.entryType,darak:t.darak,
-    currency:t.currency,amount:Number(t.amount)||0,hawalaNo:t.hawalaNo||null,detail:t.detail||null,
-    status:'pending',createdAt:now,branch:br};
-  const del=Object.assign({},t,{deleted:true,deletedAt:now,updatedAt:now});
-  return queueAny([{type:'delete',col:'txns',id:t.id,data:del},
-    {type:'set',col:'pendingTxns',id:pid,data:pend,_new:true},
-    auditOp('delete',del,t),auditPending('add',pend,null)]);
+  const snaps=group.map(x=>JSON.parse(JSON.stringify(x)));
+  const snapPrimary=JSON.parse(JSON.stringify(branchLeg));
+  const remoteIds=remoteIdsForCross({root,br,originBranch:String(info.originBranch||t.originBranch||br),orig,items:group},t);
+  const ops=[];
+  group.forEach(x=>{
+    if(!x||!x.id)return;
+    const del=Object.assign({},x,{deleted:true,deletedAt:now,updatedAt:now,branch:String(x.branch||br)});
+    ops.push({type:'delete',col:'txns',id:x.id,data:del});
+    ops.push(auditOp('delete',Object.assign({},x,{deleted:true}),x));
+  });
+  if(remote){
+    const pend={id:pid,type:'delete',fromBranch:br,toBranchAccountId:t.accountId,
+      toBranchAccountName:remote,linkedFromTxnId:root,txnIds:group.map(x=>x.id),
+      remoteTxnIds:remoteIds,deletedData:snapPrimary,deletedDataList:snaps,fullPair:group.length>1,
+      date:branchLeg.date||t.date,pageNo:branchLeg.pageNo!=null?branchLeg.pageNo:null,
+      entryType:branchLeg.entryType,darak:branchLeg.darak,currency:branchLeg.currency,
+      amount:Number(branchLeg.amount)||0,hawalaNo:branchLeg.hawalaNo||null,detail:branchLeg.detail||null,
+      status:'pending',createdAt:now,branch:br,
+      ...(orig&&(orig.counterpartCustomerId||orig.counterpartCustomerName)?{counterpartCustomerId:orig.counterpartCustomerId||'',
+        counterpartCustomerName:orig.counterpartCustomerName||'',counterpartCustomerType:orig.counterpartCustomerType||'',
+        counterpartCustomerEntryType:orig.counterpartCustomerEntryType||orig.entryType}:{}),
+      ...(orig&&(orig.senderCustomerId||orig.senderCustomerName)?{senderCustomerId:orig.senderCustomerId||'',
+        senderCustomerName:orig.senderCustomerName||'',senderCustomerType:orig.senderCustomerType||''}:{})};
+    ops.push({type:'set',col:'pendingTxns',id:pid,data:pend,_new:true});
+    ops.push(auditPending('add',pend,null));
+  }
+  return queueAny(ops);
 }
 
 /* ---------- boot ---------- */
@@ -8866,7 +9072,7 @@ window.openBackup=openBackup;window.selectBackupBranch=selectBackupBranch;window
 window.doLogout=doLogout;window.closeConfirm=closeConfirm;
 window.renderRoz=renderRoz;window.clearRozPage=clearRozPage;window.openRozBalance=openRozBalance;window.toggleRozSort=toggleRozSort;window.downloadRozPdf=downloadRozPdf;window.downloadRozBalPdf=downloadRozBalPdf;
 window.openRptSub=openRptSub;window.closeRptSub=closeRptSub;window.setRptKhatCur=setRptKhatCur;window.setRptMnChip=setRptMnChip;window.renderRptKhat=renderRptKhat;window.renderRptBanks=renderRptBanks;window.renderRptManafi=renderRptManafi;
-window.openEntry=openEntry;window.setEntryType=setEntryType;window.setDarak=setDarak;window.entryDateChanged=entryDateChanged;window.entryCurrencyChanged=entryCurrencyChanged;window.entryPreview=entryPreview;window.saveEntry=saveEntry;window.closeEntry=closeEntry;
+window.openEntry=openEntry;window.setEntryType=setEntryType;window.setDarak=setDarak;window.entryDateChanged=entryDateChanged;window.entryCurrencyChanged=entryCurrencyChanged;window.entryPreview=entryPreview;window.saveEntry=saveEntry;window.closeEntry=closeEntry;window.deleteEntryFromEditor=deleteEntryFromEditor;
 window.openPendingAction=openPendingAction;window.closePendingPreview=closePendingPreview;window.confirmPendingAction=confirmPendingAction;
 window.openPartyPicker=openPartyPicker;window.renderPartyList=renderPartyList;window.pickParty=pickParty;window.clearParty=clearParty;
 window.openCounterpartPicker=openCounterpartPicker;window.renderCounterpartList=renderCounterpartList;window.pickCounterpart=pickCounterpart;window.clearCounterpart=clearCounterpart;window.cpartyRefresh=cpartyRefresh;
